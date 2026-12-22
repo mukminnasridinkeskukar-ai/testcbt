@@ -164,6 +164,59 @@ Pengujian dijalankan pada harness database PostgreSQL nyata (PGlite) dengan migr
 7. **Keputusan operasional**: pengaturan `show_score_to_participant`, `passing_score`, dan saklar `exam_period_open` sesuai kebijakan panitia (menu Pengaturan Sistem).
 8. **Cadangan**: menu Backup (JSON) dijalankan berkala sebelum & sesudah gelombang ujian; atau Scheduled Backup bawaan Supabase (Settings → Database → Backups).
 
+## 11. Perbaikan pasca-deploy — login superadmin gagal 400 (23 Des 2026)
+
+**Gejala di lapangan**: halaman login `testcbt.mukminnasri.com/#/login` menampilkan
+"Username atau password salah." saat kredensial `superadmin` (SQL 010) dimasukkan;
+DevTools Console memperlihatkan 5× `Failed to load resource: 400` — seluruhnya
+dari endpoint Supabase Auth `/auth/v1/token?grant_type=password`.
+
+**Akar masalah #1 (penyebab langsung) — `AUTH_EMAIL_DOMAIN` diisi alamat e-mail.**
+Nilai yang dipakai di situs live: `mukminnasri.dinkeskukar@gmail.com` (mengandung
+`@`, tampaknya diisi dengan e-mail pemilik proyek Supabase). Aturan frontend
+`authEmail()` memetakan username → `superadmin@mukminnasri.dinkeskukar@gmail.com`
+(e-mail sintetis yang **tidak pernah ada** di Supabase Auth), padahal akun dibuat
+oleh SQL 003/010 sebagai `superadmin@cbt-sirek.kukar.id`. GoTrue menolak dengan
+400 `invalid_credentials` — pesannya identik dengan password salah (by design,
+anti user-enumeration), sehingga tidak tampak bahwa yang salah adalah e-mailnya.
+
+**Bukti diagnostik (dipanggil langsung ke proyek Supabase produksi)**:
+
+| Percobaan | E-mail yang dikirim | Hasil |
+|---|---|---|
+| 1 — seperti situs live | `superadmin@mukminnasri.dinkeskukar@gmail.com` | **400** `invalid_credentials` (reproduksi persis error user) |
+| 2 — sesuai `cbt_auth_email` SQL 003 | `superadmin@cbt-sirek.kukar.id` | **200** — token diterbitkan |
+| 3 — RPC `cbt_me` dengan token percobaan 2 | — | `ok:true` — role `SUPERADMIN`, `is_active:true` |
+
+Kesimpulan: akun, password, dan seluruh pipeline login **benar dan berfungsi**;
+hanya 1 baris konfigurasi frontend yang salah.
+
+**Perbaikan yang diterapkan pada paket ini**:
+
+1. `assets/js/config.js` → `AUTH_EMAIL_DOMAIN: 'cbt-sirek.kukar.id'` (nilai yang
+   identik dengan fungsi `cbt_auth_email` di SQL 003). Gunakan **persis** nilai ini
+   kecuali fungsi SQL tersebut diubah secara sadar — keduanya wajib identik.
+2. `assets/js/cbt-api.js` → guard baru `authDomainOk()` + `configProblem()`: bila
+   `AUTH_EMAIL_DOMAIN` berisi `@` atau formatnya bukan domain, aplikasi kini
+   menolak dengan pesan konfigurasi yang eksplisit (menyebut nilai yang salah)
+   alih-alih "Username atau password salah." — kesalahan serupa tidak akan
+   membingungkan lagi.
+3. **Wajib oleh pengguna**: commit perubahan `assets/js/config.js` (paling sedikit
+   1 baris) ke repository GitHub → Pages membangun ulang otomatis (~1 menit) →
+   hard-refresh browser (Ctrl+Shift+R) agar cache config.js baru terambil.
+
+**Akar masalah #2 (tertemu saat diagnosa) — DNS domain ganda (GitHub Pages + Vercel).**
+
+`testcbt.mukminnasri.com` punya **dua record konflik** di DNS (nameserver
+`dnsx1–4.domainesia.com`): `CNAME mukminnasridinkeskukar-ai.github.io` (GitHub
+Pages — benar) **dan** `CNAME cname.vercel-dns.com` (sisa hosting lama). Resolver
+membolak-balik keduanya: sebagian request dijawab `server: GitHub.com` (aplikasi
+baru), sebagian `server: Vercel` + `x-vercel-error: NOT_FOUND` (sisa sistem lama).
+Efeknya, aset kadang 404 acak. **Tindakan**: di panel DNS Domainesia, hapus record
+`testcbt` yang menunjuk ke `cname.vercel-dns.com` / `76.76.21.241` / `66.33.60.129`,
+sisakan hanya CNAME ke `mukminnasridinkeskukar-ai.github.io`. Ini sekaligus
+menghapus ketergantungan Vercel (melanggar batasan arsitektur bila dibiarkan).
+
 ---
 
 ### Lampiran: cara mengulang pengujian otomatis

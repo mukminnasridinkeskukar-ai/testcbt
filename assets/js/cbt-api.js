@@ -45,10 +45,30 @@
   const AUTH_DOMAIN = String(cfg.AUTH_EMAIL_DOMAIN || 'cbt-sirek.kukar.id');
 
   const PLACEHOLDER = /^(ISI-|$)/i;
+  // AUTH_EMAIL_DOMAIN wajib berupa DOMAIN (mis. "cbt-sirek.kukar.id"),
+  // BUKAN alamat e-mail lengkap. Kesalahan umum: mengisi field ini dengan
+  // e-mail (mengandung "@") → username dipetakan ke e-mail sintetis yang
+  // tidak pernah ada di Supabase Auth → login selalu 400 invalid_credentials
+  // padahal akun & password benar. Guard ini membuat kesalahan tersebut
+  // muncul sebagai pesan konfigurasi yang jelas, bukan "password salah".
+  function authDomainOk() {
+    const d = String(AUTH_DOMAIN || '').trim();
+    return !d.includes('@') && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(d);
+  }
+  function configProblem() {
+    if (!/^https:\/\/.+/.test(SUPA_URL) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(SUPA_URL)) {
+      return 'SUPABASE_URL belum benar (harus https://<ref>.supabase.co).';
+    }
+    if (SUPA_KEY.length <= 20 || PLACEHOLDER.test(SUPA_KEY)) {
+      return 'SUPABASE_ANON_KEY belum diisi (Dashboard Supabase → Settings → API → anon public).';
+    }
+    if (!authDomainOk()) {
+      return `AUTH_EMAIL_DOMAIN harus DOMAIN e-mail sintetis, identik dengan fungsi SQL cbt_auth_email (mis. 'cbt-sirek.kukar.id') — BUKAN alamat e-mail. Nilai saat ini "${AUTH_DOMAIN}" mengandung '@' sehingga login selalu gagal.`;
+    }
+    return null;
+  }
   function configured() {
-    // Produksi wajib HTTPS; localhost/127.0.0.1 diizinkan untuk pengujian lokal.
-    const urlOk = /^https:\/\/.+/.test(SUPA_URL) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(SUPA_URL);
-    return urlOk && SUPA_KEY.length > 20 && !PLACEHOLDER.test(SUPA_KEY);
+    return configProblem() === null;
   }
 
   /** Identitas login: username/HP/email → email GoTrue (aturan adaptor lama). */
@@ -187,7 +207,7 @@
   async function api(method, path, body, opts = {}) {
     if (!configured()) {
       throw new ApiError(500, 'CONFIG',
-        'Konfigurasi Supabase belum diisi. Lengkapi SUPABASE_URL dan SUPABASE_ANON_KEY pada berkas assets/js/config.js lalu muat ulang halaman.');
+        `Konfigurasi backend belum benar: ${configProblem()} Perbaiki assets/js/config.js lalu muat ulang halaman.`);
     }
     const [pathOnly, queryStr] = String(path).split('?');
     const norm = pathOnly.replace(/\/+$/, '') || '/api';
@@ -220,7 +240,7 @@
   async function login(username, password) {
     if (!configured()) {
       throw new ApiError(500, 'CONFIG',
-        'Konfigurasi Supabase belum diisi. Lengkapi SUPABASE_URL dan SUPABASE_ANON_KEY pada berkas assets/js/config.js.');
+        `Konfigurasi backend belum benar: ${configProblem()} Perbaiki assets/js/config.js lalu muat ulang halaman.`);
     }
     const c = client();
     const email = authEmail(username);
@@ -264,7 +284,7 @@
   async function healthCheck() {
     // Menggantikan /api/health: periksa konfigurasi + RPC waktu server.
     if (!configured()) {
-      return { ok: false, message: 'Konfigurasi backend belum lengkap. Buka assets/js/config.js, isi SUPABASE_URL (mis. https://abcd.supabase.co) dan SUPABASE_ANON_KEY dari Dashboard Supabase → Settings → API, lalu muat ulang halaman.' };
+      return { ok: false, message: `Konfigurasi backend belum lengkap: ${configProblem()} Buka assets/js/config.js, perbaiki, lalu muat ulang halaman.` };
     }
     try {
       const R = await callRpc('cbt_server_time', {});

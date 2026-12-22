@@ -23,5 +23,5 @@
 window.CBT_CONFIG = {
   SUPABASE_URL:      'https://xchqmdieyhjalscgsslu.supabase.co',
   SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhjaHFtZGlleWhqYWxzY2dzc2x1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc5MzExNjIsImV4cCI6MjExMzUwNzE2Mn0.lmTlQ-CjYUllTbP8vC0Q-nCZHe3SHHYl0-7V6oVnx3A',
-  AUTH_EMAIL_DOMAIN: 'mukminnasri.dinkeskukar@gmail.com',
+  AUTH_EMAIL_DOMAIN: 'cbt-sirek.kukar.id',
 };
