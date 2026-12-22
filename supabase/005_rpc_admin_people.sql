@@ -399,7 +399,9 @@ CREATE SEQUENCE IF NOT EXISTS participants_code_seq START 100001;
 -- PESERTA: EXPORT CSV (kolom tanpa password)
 -- =====================================================================
 CREATE OR REPLACE FUNCTION cbt_admin_participants_export()
-RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+-- PATCH AUDIT: VOLATILE (bukan STABLE) — menulis audit; fungsi STABLE dijalankan
+-- PostgREST dalam transaksi read-only → gagal 405 di produksi.
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public AS $$
 DECLARE g users; rows jsonb;
 BEGIN
   g := cbt_guard_admin();

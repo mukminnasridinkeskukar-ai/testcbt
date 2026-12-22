@@ -6,10 +6,13 @@
   <title>Halaman tidak ditemukan — TEST-CBT SIREK</title>
   <script>
     // GitHub Pages: jalur tanpa hash dialihkan ke aplikasi (routing hash-based).
+    // PATCH AUDIT: redirect sebelumnya memakai pathname-relatif (…/index.html
+    // di folder path yang salah) sehingga path bersarang bisa berputar
+    // 404 → redirect → 404. Repository ini adalah user site (<user>.github.io)
+    // dengan custom domain — base SELALU root, jadi arahkan ke origin root.
     (function () {
-      var target = location.pathname.replace(/[^/]*$/, '') + 'index.html';
-      var hash = location.hash || '';
-      location.replace(target + hash);
+      var target = location.origin + '/index.html' + (location.hash || '');
+      location.replace(target);
     })();
   </script>
 </head>

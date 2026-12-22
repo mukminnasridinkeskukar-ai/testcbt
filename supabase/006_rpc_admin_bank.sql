@@ -113,8 +113,9 @@ BEGIN
 
   WITH base AS (
     SELECT q.id, q.type, q.formation_id, q.kode_soal, q.question_text, q.question_image,
-           q.difficulty, q.correct_label, q.explanation, q.is_active, f.name AS formation_name,
-           (SELECT COALESCE(jsonb_agg(jsonb_build_object('label', o.label, 'option_text', o.option_text, 'option_image', o.option_image)
+           q.difficulty, q.correct_label, q.explanation, q.is_active, q.created_at,
+           f.name AS formation_name,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('label', o.label, 'text', o.option_text, 'image', o.option_image)
                      ORDER BY o.sort_order), '[]'::jsonb)
             FROM question_options o WHERE o.question_id = q.id) AS options
     FROM questions q LEFT JOIN formations f ON f.id = q.formation_id
@@ -129,8 +130,9 @@ BEGIN
 
   WITH base AS (
     SELECT q.id, q.type, q.formation_id, q.kode_soal, q.question_text, q.question_image,
-           q.difficulty, q.correct_label, q.explanation, q.is_active, f.name AS formation_name,
-           (SELECT COALESCE(jsonb_agg(jsonb_build_object('label', o.label, 'option_text', o.option_text, 'option_image', o.option_image)
+           q.difficulty, q.correct_label, q.explanation, q.is_active, q.created_at,
+           f.name AS formation_name,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('label', o.label, 'text', o.option_text, 'image', o.option_image)
                      ORDER BY o.sort_order), '[]'::jsonb)
             FROM question_options o WHERE o.question_id = q.id) AS options
     FROM questions q LEFT JOIN formations f ON f.id = q.formation_id
@@ -141,14 +143,15 @@ BEGIN
       AND (COALESCE(p_difficulty,'') = '' OR q.difficulty = p_difficulty)
       AND (COALESCE(p_active,'') = '' OR q.is_active = (p_active = '1'))
   ), page_rows AS (SELECT * FROM base ORDER BY created_at DESC, id LIMIT v_per OFFSET v_off)
+  -- PATCH AUDIT: 'options' memakai kolom yang sudah dihitung benar di CTE base
+  -- (subquery lama "WHERE o.question_id = id" ter-resolve ke o.id → selalu
+  -- false → daftar soal selalu menampilkan pilihan kosong).
   SELECT COALESCE(jsonb_agg(jsonb_build_object(
       'id', id, 'type', type, 'formation_id', formation_id, 'formation_name', formation_name,
       'kode_soal', kode_soal, 'question_text', question_text, 'question_image', question_image,
       'difficulty', difficulty, 'correct_label', correct_label, 'explanation', explanation,
       'is_active', is_active,
-      'options', (SELECT COALESCE(jsonb_agg(jsonb_build_object('label', o.label, 'option_text', o.option_text)
-                    ORDER BY o.sort_order), '[]'::jsonb)
-                  FROM question_options o WHERE o.question_id = id)) ORDER BY created_at DESC), '[]'::jsonb)
+      'options', options) ORDER BY created_at DESC), '[]'::jsonb)
     INTO items FROM page_rows;
 
   RETURN jsonb_build_object('ok', true, 'data', jsonb_build_object(
@@ -378,8 +381,12 @@ BEGIN
 END $$;
 
 -- BANK SOAL: export CSV (termasuk kunci — HANYA superadmin)
+-- PATCH AUDIT: VOLATILE (bukan STABLE) — fungsi ini menulis audit (cbt_audit);
+-- PostgREST menjalankan fungsi STABLE dalam transaksi read-only sehingga
+-- versi STABLE selalu gagal 405 "cannot execute INSERT in a read-only
+-- transaction" di produksi.
 CREATE OR REPLACE FUNCTION cbt_admin_questions_export()
-RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public AS $$
 DECLARE g users; rows jsonb;
 BEGIN
   g := cbt_guard_admin();

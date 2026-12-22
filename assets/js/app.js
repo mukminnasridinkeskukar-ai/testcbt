@@ -1216,11 +1216,6 @@ function toggleSidebar(open) {
 }
 
 const qsB = (obj) => { const p = new URLSearchParams(); for (const [k, v] of Object.entries(obj)) if (v !== '' && v !== null && v !== undefined) p.set(k, v); return p.toString(); };
-function pageHead(title, actions = []) {
-  return h('div', { style: 'display:flex;gap:12px;align-items:center;flex-wrap:wrap' },
-    h('h3', { style: 'font-size:1.05rem;margin-right:auto' }, title),
-    actions);
-}
 function statCard(ico, cls, value, label) {
   return h('div', { class: 'stat' }, h('div', { class: `ico ${cls}` }, ico), h('div', {}, h('b', {}, value), h('span', {}, label)));
 }
@@ -1324,8 +1319,11 @@ async function pageDashboard(root) {
 }
 async function backupBtn() {
   try {
-    // JSON via RPC — divalidasi status HTTP (bukan blob mentah)
-    const d = await api('POST', '/api/admin/backup');
+    // JSON via RPC — divalidasi status HTTP (bukan blob mentah).
+    // PATCH AUDIT: GET (bukan POST) — hanya route GET yang terdaftar di
+    // cbt-api.js; POST menyebabkan 404 "Endpoint tidak dikenal" sehingga
+    // tombol Backup mati di produksi. Backup adalah operasi baca/ekspor.
+    const d = await api('GET', '/api/admin/backup');
     downloadBlob(`backup-testcbt-${new Date().toISOString().slice(0, 10)}.json`,
       new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }));
     toast('Backup diunduh', 'Data JSON seluruh tabel utama.', 'ok');
@@ -1820,7 +1818,7 @@ function questionEditor(type, formations, cur, reload) {
   const optWrap = h('div', { class: 'form-grid' });
   for (const l of ['A', 'B', 'C', 'D', 'E']) {
     const inp = h('textarea', { class: 'input', style: 'min-height:60px', placeholder: `Pilihan ${l}` });
-    inp.value = cur?.options?.find((o) => o.label === l)?.option_text || '';
+    inp.value = cur?.options?.find((o) => o.label === l)?.text || '';
     optInputs[l] = inp;
     optWrap.append(h('div', { class: 'field' },
       h('label', { style: 'display:flex;align-items:center;gap:8px' },

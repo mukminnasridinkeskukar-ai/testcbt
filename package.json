@@ -3,10 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "TEST-CBT SIREK — Platform CBT Seleksi Tenaga Medis & Tenaga Kesehatan Kab. Kutai Kartanegara. Frontend statis GitHub Pages + Supabase (Database + Auth + RLS) sebagai satu-satunya backend.",
-  "dependencies": {
-    "@supabase/supabase-js": "^2.45.0"
-  },
+  "description": "TEST-CBT SIREK — Platform CBT Seleksi Tenaga Medis & Tenaga Kesehatan Kab. Kutai Kartanegara. Frontend statis GitHub Pages + Supabase (Database + Auth + RLS) sebagai satu-satunya backend. Catatan: supabase-js di-vendor (assets/js/vendor/supabase.umd.js) — tidak ada build step.",
   "engines": {
     "node": ">=18"
   }

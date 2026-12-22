@@ -226,5 +226,5 @@ menghapus ketergantungan Vercel (melanggar batasan arsitektur bila dibiarkan).
 cd supabase/test && npm i @electric-sql/pglite && node run-tests.mjs
 
 # 2) Verifikasi kunci EXECUTE per peran (dari root repo):
-node scripts/e2e/verify-exec-lock.mjs   # salinan skrip ada di luar repo (paket rebuild)
+cd supabase/test && npm i @electric-sql/pglite && node verify-exec-lock.mjs
 ```
