@@ -1,0 +1,12 @@
+# Dependensi npm (hanya untuk pengujian lokal supabase/test)
+node_modules/
+
+# Berkas rahasia lokal — JANGAN pernah menyimpan service_role key di repo
+.env
+.env.*
+
+# Berkas sistem
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log

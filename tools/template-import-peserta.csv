@@ -1,0 +1,3 @@
+nama_lengkap;nik;nomor_registrasi;tempat_lahir;tanggal_lahir;jenis_kelamin;profesi;formasi;unit_formasi;nomor_handphone;email;username;password;status
+Contoh Nama;1600000000000001;REG-101;Tenggarong;1996-05-10;L;Dokter;DOKUM;UKM Puskesmas;081200000001;;peserta101;;AKTIF
+Contoh Kedua;;REG-102;Tenggarong;1997-01-20;P;Perawat;PERAWAT_PROFESI;RSD Taman Harapan;081200000002;dua@mail.test;peserta102;;AKTIF
