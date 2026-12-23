@@ -10,7 +10,11 @@
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+
+const md5 = (s) => createHash('md5').update(s).digest('hex');
+const NULL_uuid = () => null;
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const SUPA = path.resolve(DIR, '..');
@@ -86,9 +90,20 @@ await execFile(P('007_rpc_admin_ops.sql'));
 await execFile(P('008_cron.sql'));
 await execFile(P('009_exec_lock.sql'));
 await execFile(P('010_seed_superadmin.sql'));
+await execFile(P('011_email_login_migration.sql'));
 const fnCount = (await db.query("SELECT count(*) n FROM pg_proc WHERE proname LIKE 'cbt_%'")).rows[0].n;
 expect(fnCount >= 45, `Semua fungsi cbt_* terdaftar (${fnCount})`);
 console.log('  ✅ Semua migrasi terpasang tanpa error');
+
+// ---------------------------------------------------------------------
+console.log('== 0b. Volatilitas fungsi (bug read-only 405) + index migrasi ==');
+const vol = async (name) => (await db.query(`SELECT provolatile FROM pg_proc WHERE proname='${name}'`)).rows[0]?.provolatile;
+expect(await vol('cbt_exam_get') === 'v', 'cbt_exam_get VOLATILE (menulis saat finalisasi lazy)');
+expect(await vol('cbt_admin_monitoring') === 'v', 'cbt_admin_monitoring VOLATILE (memanggil auto-finalize)');
+expect(await vol('cbt_admin_participants_export') === 'v', 'cbt_admin_participants_export VOLATILE');
+const idxCount = (await db.query(`SELECT count(*) n FROM pg_indexes WHERE schemaname='public' AND indexname IN
+  ('users_email_uidx','participants_email_idx','audit_logs_action_time_idx','exam_sessions_open_idx','participant_exams_status_deadline_idx','participants_code_idx')`)).rows[0].n;
+expect(idxCount === 6, `Index migrasi 011 terpasang (6, dapat ${idxCount})`);
 
 // superadmin id
 let adm = await q(`SELECT id, username FROM users WHERE role='SUPERADMIN' AND deleted_at IS NULL`);
@@ -150,31 +165,96 @@ r = await rpc('cbt_admin_questions_import', [[{ ...mkSoal(1), pertanyaan: 'Soal 
 expect(r.ok && r.data.updated === 1 && r.data.imported === 0, 'Impor ulang kode sama → UPSERT (tanpa duplikat)');
 
 // ---------------------------------------------------------------------
-console.log('== 3. Admin: impor peserta CSV ==');
+console.log('== 3. Admin: impor peserta CSV (KONTRAK BARU: email+password wajib) ==');
 const rowsPes = [
-  { nama_lengkap: 'Peserta Satu', nomor_handphone: '081200000001', email: '', formasi: 'DOKUM', username: '081200000001', password: '', status: 'AKTIF' },
-  { nama_lengkap: 'Peserta Dua', nomor_handphone: '081200000002', email: 'dua@contoh.id', formasi: 'dokter umum', username: 'peserta2', nik: '1601010101010002', nomor_registrasi: 'REG-002' },
-  { nama_lengkap: 'Duplikat', nomor_handphone: '081200000003', formasi: 'DOKUM', username: '081200000001' },
-  { nama_lengkap: 'HP Rusak', nomor_handphone: 'abc', formasi: 'DOKUM', username: 'peserta4' },
+  { nama_lengkap: 'Peserta Satu', nomor_handphone: '081200000001', email: 'satu@contoh.id', formasi: 'DOKUM', username: '081200000001', password: 'SandiSatu01', status: 'AKTIF' },
+  { nama_lengkap: 'Peserta Dua', nomor_handphone: '081200000002', email: 'dua@contoh.id', formasi: 'dokter umum', username: 'peserta2', nik: '1601010101010002', nomor_registrasi: 'REG-002', password: 'SandiDua02!' },
+  { nama_lengkap: 'Duplikat', nomor_handphone: '081200000003', email: 'satu@contoh.id', formasi: 'DOKUM', username: '081200000003', password: 'Duplikat99' },
+  { nama_lengkap: 'HP Rusak', nomor_handphone: 'abc', formasi: 'DOKUM', username: 'peserta4', email: 'empat@contoh.id', password: 'SandiEmpat9' },
+  { nama_lengkap: 'Tanpa Password', email: 'nopass@contoh.id', formasi: 'DOKUM', username: 'nopass' },
 ];
 r = await rpc('cbt_admin_participants_import', [rowsPes, false]);
 const impDbg = r.ok ? '' : ` [${r.error}: ${r.message}]`;
-expect(r.ok && r.data.imported === 2, `Impor 2 peserta valid (dapat ${r.data?.imported})${impDbg}`,
-  r.ok ? JSON.stringify(r.data.failed.slice(0, 3)) : '');
-expect(r.data.fail_count === 1 && /handphone/i.test(r.data.failed[0].message), 'Baris HP tidak valid ditolak dengan alasan');
-expect(r.data.skipped === 1, 'Username duplikat dilewati (tanpa akun ganda)');
+expect(r.ok && r.data.read === 5, `Laporan impor: 5 baris terbaca (dapat ${r.data?.read})${impDbg}`);
+expect(r.ok && r.data.imported === 2, `Impor 2 akun baru (dapat ${r.data?.imported})${impDbg}`,
+  r.ok ? JSON.stringify(r.data.failed.slice(0, 4)) : '');
+expect(r.data.fail_count === 2, '2 baris gagal dengan alasan (HP rusak + tanpa password)');
+expect(/handphone|password/.test(r.data.failed.map(f=>f.message).join(' ')), 'Alasan kegagalan baris tercantum jelas');
+expect(r.data.skipped === 1, 'Email duplikat di CSV dilewati (tanpa akun ganda)');
+// Impor ulang → MERGE: akun existing DIPERBARUI (bukan duplikat baru)
 r = await rpc('cbt_admin_participants_import', [rowsPes, false]);
-expect(r.data.imported === 0 && r.data.skipped >= 2, 'Impor ulang → semua dilewati (anti-duplikat)', `imported=${r.data.imported} skipped=${r.data.skipped}`);
-
-let ps = await q(`SELECT p.id, p.user_id, u.username, p.nik, p.participant_code FROM participants p JOIN users u ON u.id = p.user_id ORDER BY u.username`);
+expect(r.data.imported === 0 && r.data.updated === 2, 'Impor ulang → MERGE (2 diperbarui, 0 duplikat baru)', `imported=${r.data.imported} updated=${r.data.updated} skipped=${r.data.skipped}`);
+// Email login di auth.users (GoTrue) = email nyata; password = persis isian
+let ps = await q(`SELECT p.id, p.user_id, u.username, u.email AS u_email, p.nik, p.participant_code,
+  a.email AS auth_email, a.encrypted_password AS pw_hash
+  FROM participants p JOIN users u ON u.id = p.user_id JOIN auth.users a ON a.id = u.id
+  ORDER BY u.username`);
 const A = ps.find((x) => x.username === '081200000001');
 const B = ps.find((x) => x.username === 'peserta2');
-expect(!!A && !!B, 'Peserta A (login HP) & B tersimpan');
+expect(!!A && !!B, 'Peserta A (login email satu@contoh.id) & B tersimpan');
+expect(A.auth_email === 'satu@contoh.id' && B.auth_email === 'dua@contoh.id',
+  'Email login GoTrue = EMAIL NYATA isi Superadmin', JSON.stringify([A?.auth_email, B?.auth_email]));
+expect(A.pw_hash === 'stub$' + md5('SandiSatu01'), 'Password tersimpan persis isian (hash sesuai input, tanpa perubahan)');
 expect(/^98[0-9]{14}$/.test(A.nik), 'NIK sementara sintetis unik utk CSV tanpa NIK', A.nik);
+// baris dengan password kosong pada akun EXISTING tidak mengubah password
+await rpc('cbt_admin_participants_import', [[{ nama_lengkap: 'Peserta Satu', email: 'satu@contoh.id', username: '081200000001', formasi: 'DOKUM' }], false]);
+const pwA2 = (await q(`SELECT a.encrypted_password pw FROM auth.users a WHERE a.email='satu@contoh.id'`))[0].pw;
+expect(pwA2 === 'stub$' + md5('SandiSatu01'), 'CSV tanpa password pada akun existing → password TIDAK berubah');
 
 // export tanpa password
 r = await rpc('cbt_admin_participants_export');
 expect(r.ok && !('password' in r.data.rows[0]), 'Export peserta TIDAK memuat password');
+// daftar peserta: total terisi, payload ringan (tanpa foto base64)
+r = await rpc('cbt_admin_participants_list', [1, 20, '', NULL_uuid(), '', '']);
+expect(r.ok && r.data.total >= 2 && r.data.items.length >= 2, 'Daftar peserta: total terisi (pagination hidup)', JSON.stringify({ total: r.data?.total }));
+expect(!('photo_data' in r.data.items[0]) && 'has_photo' in r.data.items[0], 'Daftar peserta: payload ringan (has_photo, tanpa photo_data)');
+
+// ---------------------------------------------------------------------
+console.log('== 3b. Admin: buat/perbarui peserta (EMAIL LOGIN tersinkron) ==');
+// Buat: email wajib + password wajib; username otomatis dari email
+r = await rpc('cbt_admin_participant_save', [{ full_name: 'Peserta Form', participant_code: 'REG-F01', email: 'form.satu@contoh.id', password: 'RahasiaForm1', formation_id: '' }]);
+expect(r.ok, 'Buat peserta via form (email+password) berhasil', r.ok ? '' : `[${r.error}: ${r.message}]`);
+const F1 = (await q(`SELECT p.id, p.user_id FROM participants p JOIN users u ON u.id=p.user_id WHERE u.email='form.satu@contoh.id'`))[0];
+const fAuth = (await q(`SELECT a.email, a.encrypted_password FROM auth.users a WHERE a.id=$1`, [F1.user_id]))[0];
+expect(fAuth.email === 'form.satu@contoh.id', 'Akun auth dibuat dengan EMAIL NYATA (dapat dipakai login)', fAuth.email);
+expect(fAuth.encrypted_password === 'stub$' + md5('RahasiaForm1'), 'Password persis isian Superadmin (bcrypt di produksi)');
+const fUname = (await q(`SELECT username FROM users WHERE id=$1`, [F1.user_id]))[0].username;
+expect(fUname === 'form.satu', `Username otomatis dari email bila kosong (${fUname})`);
+// Buat tanpa email → ditolak; tanpa password → ditolak (tidak ada password otomatis)
+r = await rpc('cbt_admin_participant_save', [{ full_name: 'Tanpa Email', participant_code: 'REG-F02', password: 'RahasiaForm2' }]);
+expect(!r.ok && /email/i.test(r.message), 'Buat peserta tanpa email DITOLAK');
+r = await rpc('cbt_admin_participant_save', [{ full_name: 'Tanpa Password', participant_code: 'REG-F03', email: 'form.tiga@contoh.id' }]);
+expect(!r.ok && /password/i.test(r.message), 'Buat peserta tanpa password DITOLAK (tidak ada password default)');
+// Email ganda ditolak
+r = await rpc('cbt_admin_participant_save', [{ full_name: 'Email Ganda', participant_code: 'REG-F04', email: 'form.satu@contoh.id', password: 'RahasiaForm4' }]);
+expect(!r.ok && r.error === 'EMAIL_TAKEN', 'Email ganda DITOLAK (EMAIL_TAKEN)');
+// Perbarui: GANTI email + password → tersinkron ke auth (bug lama: diabaikan)
+r = await rpc('cbt_admin_participant_save', [{ id: F1.id, full_name: 'Peserta Form', participant_code: 'REG-F01', email: 'form.satu.baru@contoh.id', password: 'PasswordBaru77', formation_id: '' }]);
+expect(r.ok, 'Perbarui peserta (ganti email+password) OK', r.ok ? '' : `[${r.error}: ${r.message}]`);
+const fAuth2 = (await q(`SELECT a.email, a.encrypted_password FROM auth.users a WHERE a.id=$1`, [F1.user_id]))[0];
+expect(fAuth2.email === 'form.satu.baru@contoh.id', 'Email login GANTI ikut tersinkron ke GoTrue', fAuth2.email);
+expect(fAuth2.encrypted_password === 'stub$' + md5('PasswordBaru77'), 'Password GANTI tersimpan (bug lama: diabaikan)');
+// Perbarui TANPA password → password tidak berubah (tidak diubah diam-diam)
+await rpc('cbt_admin_participant_save', [{ id: F1.id, full_name: 'Peserta Form', participant_code: 'REG-F01', email: 'form.satu.baru@contoh.id', password: '', formation_id: '' }]);
+const fAuth3 = (await q(`SELECT a.encrypted_password FROM auth.users a WHERE a.id=$1`, [F1.user_id]))[0];
+expect(fAuth3.encrypted_password === 'stub$' + md5('PasswordBaru77'), 'Perbarui tanpa password → password TIDAK diubah otomatis');
+// cbt_me menampilkan email login
+await setUid(F1.user_id);
+r = await rpc('cbt_me');
+expect(r.ok && r.data.user.login_email === 'form.satu.baru@contoh.id', 'cbt_me mengembalikan email login', JSON.stringify(r.data?.user?.login_email));
+
+// ---------------------------------------------------------------------
+console.log('== 3c. Migrasi email peserta legacy (sintetis → email nyata) ==');
+// Simulasi akun lama: auth email sintetis dari username, profil ber-email
+await q(`SELECT cbt_provision_auth_user('legacyuser','LegacyPass1','PESERTA','Peserta Legacy')`);
+const legacyU = (await q(`SELECT id FROM auth.users WHERE email='legacyuser@cbt-sirek.kukar.id'`))[0];
+await q(`INSERT INTO users (id, username, role, full_name, email, is_active) VALUES ($1,'legacyuser','PESERTA','Peserta Legacy','legacy@contoh.id',true)`, [legacyU.id]);
+await q(`INSERT INTO participants (user_id, participant_code, nik, full_name, email, status) VALUES ($1,'REG-L01','1609999999999991','Peserta Legacy','legacy@contoh.id','AKTIF')`, [legacyU.id]);
+r = await rpc('cbt_migrate_legacy_auth_email');
+const legacyRow = r.data.rows.find((x) => x.username === 'legacyuser');
+expect(r.ok && legacyRow && legacyRow.result === 'DIPINDAHKAN', 'Migrasi legacy: email login pindah ke email nyata', JSON.stringify(legacyRow));
+const legacyNow = (await q(`SELECT email FROM auth.users WHERE id=$1`, [legacyU.id]))[0].email;
+expect(legacyNow === 'legacy@contoh.id', 'Email login legacy kini email nyata (password tetap sama)');
 
 // ---------------------------------------------------------------------
 console.log('== 4. RLS & kunci jawaban: akses langsung ditutup ==');
@@ -235,6 +315,9 @@ expect(r.ok && r.data.answered_count === 1, 'Autosave jawaban benar #1');
 const q2 = r2q(await rpc('cbt_exam_get'), 2);
 r = await rpc('cbt_exam_answer', [q2.id, key === 'A' ? 'B' : 'A', true, false]);
 expect(r.ok && r.data.answered_count === 2, 'Autosave jawaban salah #2 (ditandai)');
+// PATCH PERFORMA: tidak ada baris audit per-autosave (60k+ baris per sesi saat 500 peserta)
+const ansAudit = (await q(`SELECT count(*) n FROM audit_logs WHERE action='ANSWER_SAVE'`))[0].n;
+expect(ansAudit === 0, 'TIDAK ada audit log per-autosave (beban tulis ratusan peserta)', `n=${ansAudit}`);
 r = await rpc('cbt_exam_finish');
 expect(r.ok && r.data.status === 'SELESAI' && r.data.show_score === false, 'finish → SELESAI, nilai disembunyikan (default)');
 r = await rpc('cbt_exam_start');
@@ -295,7 +378,7 @@ console.log('== 9. Dashboard, monitoring, hasil, audit, backup ==');
 await setUid(ADMIN);
 r = await rpc('cbt_admin_dashboard');
 const st = r.data.stats;
-expect(st.total_participants === 2 && st.finished === 2 && st.q_umum === 25, 'Dashboard statistik tepat', JSON.stringify(st));
+expect(st.total_participants >= 2 && st.finished === 2 && st.q_umum === 25, 'Dashboard statistik tepat', JSON.stringify(st));
 r = await rpc('cbt_admin_monitoring');
 expect(r.ok && typeof r.data.summary.selesai === 'number', 'Monitoring OK');
 r = await rpc('cbt_admin_results_list');
@@ -307,7 +390,7 @@ expect(r.data.rows.length === 135, 'Export bank soal CSV OK (135)');
 r = await rpc('cbt_admin_audit_list', [1, 30, 'EXAM_RESET', '']);
 expect(r.ok && r.data.items.length === 1, 'Filter audit EXAM_RESET berfungsi');
 r = await rpc('cbt_admin_backup');
-expect(r.ok && r.data.counts.participants === 2 && Array.isArray(r.data.exams), 'Backup JSON lengkap');
+expect(r.ok && r.data.counts.participants >= 2 && Array.isArray(r.data.exams), 'Backup JSON lengkap');
 r = await rpc('cbt_admin_settings_get');
 expect(typeof r.data.settings.exam_period_open === 'boolean' || r.data.settings.exam_period_open === true, 'Settings terbaca ter-parsing');
 

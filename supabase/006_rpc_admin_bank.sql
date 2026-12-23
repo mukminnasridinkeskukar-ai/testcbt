@@ -22,7 +22,8 @@ END $$;
 CREATE OR REPLACE FUNCTION cbt_admin_admin_save(p_body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, auth AS $$
 DECLARE g users; v_id uuid := NULLIF(p_body->>'id','')::uuid; v_uname text := lower(btrim(COALESCE(p_body->>'username','')));
-        u users%ROWTYPE; v_active int;
+        v_email text := lower(btrim(COALESCE(p_body->>'email','')));
+        u users%ROWTYPE; v_active int; v_password text := p_body->>'password';
 BEGIN
   g := cbt_guard_admin();
   IF g.id IS NULL THEN RETURN jsonb_build_object('ok',false,'status',403,'error','FORBIDDEN','message','Hanya Superadmin.'); END IF;
@@ -34,15 +35,20 @@ BEGIN
     IF v_uname = '' OR COALESCE(p_body->>'full_name','') = '' THEN
       RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Username dan nama wajib diisi.');
     END IF;
-    IF COALESCE(p_body->>'password','') = '' OR length(p_body->>'password') < 8 THEN
-      RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Password wajib (minimal 8 karakter).');
+    IF COALESCE(v_password,'') = '' OR length(v_password) < 6 THEN
+      RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Password wajib (minimal 6 karakter).');
     END IF;
     IF EXISTS (SELECT 1 FROM users WHERE lower(username) = v_uname AND deleted_at IS NULL) THEN
       RETURN jsonb_build_object('ok',false,'status',409,'error','USERNAME_TAKEN','message','Username sudah dipakai.');
     END IF;
-    v_id := cbt_provision_auth_user(v_uname, p_body->>'password', 'SUPERADMIN', p_body->>'full_name');
+    IF v_email <> '' AND EXISTS (SELECT 1 FROM users WHERE lower(email) = v_email AND deleted_at IS NULL) THEN
+      RETURN jsonb_build_object('ok',false,'status',409,'error','EMAIL_TAKEN','message','Email sudah dipakai.');
+    END IF;
+    -- Superadmin: email login = email nyata bila diisi; bila kosong, email
+    -- sintetis dari username (login tetap memakai username).
+    v_id := cbt_provision_auth_user(v_uname, v_password, 'SUPERADMIN', p_body->>'full_name', v_email);
     INSERT INTO users (id, username, role, full_name, email, is_active)
-      VALUES (v_id, v_uname, 'SUPERADMIN', p_body->>'full_name', NULLIF(btrim(COALESCE(p_body->>'email','')),''), true);
+      VALUES (v_id, v_uname, 'SUPERADMIN', p_body->>'full_name', NULLIF(v_email,''), true);
     PERFORM cbt_audit('ADMIN_CREATE', 'users', v_id, jsonb_build_object('username', v_uname));
     RETURN jsonb_build_object('ok', true, 'data', jsonb_build_object('id', v_id, 'created', true));
   ELSE
@@ -51,10 +57,26 @@ BEGIN
     IF EXISTS (SELECT 1 FROM users WHERE lower(username) = v_uname AND deleted_at IS NULL AND id <> v_id) THEN
       RETURN jsonb_build_object('ok',false,'status',409,'error','USERNAME_TAKEN','message','Username sudah dipakai.');
     END IF;
+    IF COALESCE(v_password,'') <> '' AND length(v_password) < 6 THEN
+      RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Password minimal 6 karakter.');
+    END IF;
     UPDATE users SET username = v_uname, full_name = COALESCE(NULLIF(p_body->>'full_name',''), full_name),
-                     email = CASE WHEN p_body ? 'email' THEN NULLIF(btrim(COALESCE(p_body->>'email','')),'') ELSE email END,
+                     email = CASE WHEN p_body ? 'email' THEN NULLIF(v_email,'') ELSE email END,
                      is_active = COALESCE((p_body->>'is_active')::boolean, is_active)
       WHERE id = v_id;
+    -- PATCH KRITIS (paritas dengan perbaikan peserta): ubah username/email
+    -- admin kini ikut memperbarui identitas auth GoTrue — sebelumnya hanya
+    -- tabel profil yang berubah sehingga login admin rusak setelah edit.
+    DECLARE v_new_auth_email text;
+    BEGIN
+      v_new_auth_email := COALESCE(NULLIF(v_email,''), CASE WHEN v_uname <> '' THEN cbt_auth_email(v_uname) ELSE NULL END);
+      IF v_new_auth_email IS NOT NULL THEN
+        PERFORM cbt_set_auth_email(v_id, v_new_auth_email);
+      END IF;
+    END;
+    IF COALESCE(v_password,'') <> '' THEN
+      PERFORM cbt_set_auth_password(v_id, v_password);
+    END IF;
     PERFORM cbt_audit('ADMIN_UPDATE', 'users', v_id, jsonb_build_object('username', v_uname));
     RETURN jsonb_build_object('ok', true, 'data', jsonb_build_object('id', v_id, 'created', false));
   END IF;
@@ -85,8 +107,8 @@ DECLARE g users;
 BEGIN
   g := cbt_guard_admin();
   IF g.id IS NULL THEN RETURN jsonb_build_object('ok',false,'status',403,'error','FORBIDDEN','message','Hanya Superadmin.'); END IF;
-  IF COALESCE(p_password,'') = '' OR length(p_password) < 8 THEN
-    RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Password minimal 8 karakter.');
+  IF COALESCE(p_password,'') = '' OR length(p_password) < 6 THEN
+    RETURN jsonb_build_object('ok',false,'status',400,'error','VALIDATION','message','Password minimal 6 karakter.');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_id AND role='SUPERADMIN' AND deleted_at IS NULL) THEN
     RETURN jsonb_build_object('ok',false,'status',404,'error','NOT_FOUND','message','Akun tidak ditemukan.');

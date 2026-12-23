@@ -80,8 +80,10 @@
   <div id="confirm-root"></div>
 
   <!-- ===================== JAVASCRIPT ===================== -->
-  <!-- Chart.js (CDN) untuk grafik dashboard; app.js memiliki fallback bila CDN tidak tersedia -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+  <!-- Chart.js di-VENDOR lokal (assets/js/vendor/) — tanpa CDN pihak
+       ketiga agar seluruh aset hanya dari GitHub Pages; app.js tetap
+       memiliki fallback tabel bila berkas gagal dimuat. -->
+  <script src="assets/js/vendor/chart.umd.min.js" defer></script>
   <!-- Urutan wajib: config → supabase-js (vendored, tanpa CDN) → transport → aplikasi -->
   <script src="assets/js/config.js" defer></script>
   <script src="assets/js/vendor/supabase.umd.js" defer></script>

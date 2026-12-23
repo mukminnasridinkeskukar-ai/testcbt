@@ -397,7 +397,7 @@ function viewLogin(app) {
   // Kotak diagnosis otomatis — isi di-set runApiDiag() saat API tidak sehat
   const diag = h('div', { class: 'login-error api-diag' });
   if (App.apiDiag) { diag.textContent = App.apiDiag; diag.classList.add('show'); }
-  const userInput = h('input', { class: 'input', id: 'lg-user', autocomplete: 'username', placeholder: 'Username' });
+  const userInput = h('input', { class: 'input', id: 'lg-user', autocomplete: 'username email', inputmode: 'email', autocapitalize: 'none', spellcheck: false, placeholder: 'email@contoh.id' });
   const passInput = h('input', { class: 'input', id: 'lg-pass', type: 'password', autocomplete: 'current-password', placeholder: 'Password' });
   const eyeBtn = h('button', {
     class: 'eye-btn', type: 'button', 'aria-label': 'Tampilkan password',
@@ -429,7 +429,7 @@ function viewLogin(app) {
         if (e2.code === 'CONFIG' || e2.code === 'OFFLINE' || e2.code === 'RPC') runApiDiag();
         err.textContent = e2.message;
         err.classList.add('show');
-        passInput.value = '';
+        if (e2.code !== 'RATE_LIMIT') passInput.value = '';
         submitBtn.disabled = false;
         submitBtn.textContent = 'Login';
       }
@@ -437,7 +437,8 @@ function viewLogin(app) {
   },
     diag,
     err,
-    h('div', { class: 'field' }, h('label', { for: 'lg-user' }, 'Username'), userInput),
+    h('div', { class: 'field' }, h('label', { for: 'lg-user' }, 'Email'), userInput,
+      h('div', { class: 'hint', style: 'margin-top:6px' }, 'Peserta: gunakan EMAIL yang diberikan panitia. Operator: boleh username.')),
     h('div', { class: 'field' }, h('label', { for: 'lg-pass' }, 'Password'), h('div', { class: 'pass-wrap' }, passInput, eyeBtn)),
     submitBtn,
   );
@@ -460,7 +461,7 @@ function viewLogin(app) {
     h('div', { class: 'login-card-wrap' },
       h('div', { class: 'login-card' },
         h('h3', {}, 'Masuk ke Akun'),
-        h('p', { class: 'sub' }, 'Gunakan username dan password yang diberikan panitia. Tidak tersedia pendaftaran mandiri.'),
+        h('p', { class: 'sub' }, 'Gunakan EMAIL dan password yang diberikan panitia. Tidak tersedia pendaftaran mandiri.'),
         form,
       ),
     ),
@@ -722,22 +723,36 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
-// Outbox jawaban tertunda HANYA di memori (bukan storage browser). Setiap
-// jawaban sudah dikirim ke server seketika; outbox memegang jawaban yang
-// belum sempat terkirim saat koneksi terputus, dan dicoba kirim ulang
-// otomatis tiap 4 detik serta saat halaman ditutup (fetch keepalive).
-function outboxLoad() {
-  return {};
+// Outbox jawaban tertunda: disimpan di sessionStorage per-exam (bukan
+// localStorage) sehingga JAWABAN YANG BELUM TERKIRIM TETAP ADA saat halaman
+// direfresh di tengah koneksi putus — sesuai ketentuan sistem autosave:
+// "pertahankan jawaban sementara secara aman di browser dan sinkronkan
+// kembali ketika koneksi pulih". Sumber kebenaran akhir tetap database:
+// begitu jawaban terkonfirmasi server, entri outbox dihapus.
+function outboxKey(examId) { return `cbt-outbox-${examId}`; }
+function outboxLoad(examId) {
+  try { return JSON.parse(sessionStorage.getItem(outboxKey(examId)) || '{}') || {}; }
+  catch { return {}; }
 }
-function outboxSave() { /* memori saja — sumber kebenaran tetap server */ }
+function outboxSave(examId, E) {
+  try {
+    const k = outboxKey(examId);
+    if (!E || !Object.keys(E).length) sessionStorage.removeItem(k);
+    else sessionStorage.setItem(k, JSON.stringify(E));
+  } catch { /* kuota penuh — jawaban tetap dikirim langsung */ }
+}
+function outboxClear(examId) { try { sessionStorage.removeItem(outboxKey(examId)); } catch {} }
 
 // Upaya terakhir mengirim jawaban tertunda saat halaman ditutup/refresh
 // (fetch keepalive dengan Bearer JWT ke PostgREST — tanpa kode server).
 window.addEventListener('pagehide', () => {
   const E = App.exam;
   if (!E) return;
+  scheduleFlushCancel();
+  flushOutbox();
   window.CbtApi.keepaliveAnswer(E.outbox);
 });
+window.addEventListener('online', () => { if (App.exam) scheduleFlush(0); });
 
 async function viewExam(app) {
   let d;
@@ -795,7 +810,7 @@ async function viewExam(app) {
   renderExamUI(app);
   every(1000, examTick);
   every(30000, examHeartbeat);
-  every(4000, flushOutbox);
+  every(15000, () => { if (App.exam && Object.keys(App.exam.outbox).length) flushOutbox(); }); // safety-net
   flushOutbox();
 }
 
@@ -953,7 +968,25 @@ function selectAnswer(q, label) {
   setAnswer(q, { label, confirmed: changed ? false : q.confirmed });
 }
 
-/** Perbarui jawaban + kirim ke server (autosave dengan outbox). */
+// ---------------------------------------------------------------------
+// AUTOSAVE: debounce + retry exponential backoff + indikator status.
+//   * Perubahan jawaban masuk outbox lalu dikirim sehabis 300 ms (debounce
+//     — perubahan cepat beruntun pada soal yang sama digabung 1 request).
+//   * Gagal jaringan → retry dengan backoff 1s, 2s, 4s … maks 30s; sukses
+//     mengembalikan delay ke 1s. Safety-net interval 15 s tetap berjalan.
+//   * Indikator status tidak pernah menampilkan "TERSIMPAN" sebelum
+//     Supabase mengonfirmasi (hanya setelah RPC ok dan outbox kosong).
+// ---------------------------------------------------------------------
+let flushTimer = null;
+let flushDelay = 1000;          // exponential backoff (ms)
+const FLUSH_DEBOUNCE = 300;
+function scheduleFlush(ms) {
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => { flushTimer = null; flushOutbox(); }, ms ?? FLUSH_DEBOUNCE);
+}
+function scheduleFlushCancel() { clearTimeout(flushTimer); flushTimer = null; }
+
+/** Perbarui jawaban + masukkan outbox (terkirim otomatis ter-debounce). */
 function setAnswer(q, patch) {
   const E = App.exam;
   if (!E) return;
@@ -963,23 +996,30 @@ function setAnswer(q, patch) {
   E.outbox[q.id] = { label: q.selected, marked: q.marked, confirmed: q.confirmed, ts: Date.now() };
   outboxSave(E.id, E.outbox);
   renderQuestion();
-  refreshGrid();
+  refreshGrid(q.id);
   updateProgress();
   updateConn('sync');
-  flushOutbox();
+  scheduleFlush();
 }
 
 let flushing = false;
 async function flushOutbox() {
   const E = App.exam;
-  if (!E || flushing || !navigator.onLine) return;
+  if (!E || flushing) return;
   const items = Object.entries(E.outbox);
   if (!items.length) {
-    updateConn('ok');
+    if (navigator.onLine) updateConn('ok');
+    return;
+  }
+  if (!navigator.onLine) {
+    // Koneksi putus: jawaban tetap aman di outbox (sessionStorage) —
+    // tampilkan status offline, sinkron ulang saat online (listener).
+    updateConn('off');
     return;
   }
   flushing = true;
   updateConn('sync');
+  let sent = 0;
   for (const [qid, it] of items) {
     try {
       await api('PUT', '/api/participant/exam/answer', {
@@ -989,29 +1029,70 @@ async function flushOutbox() {
         is_confirmed: !!it.confirmed,
       });
       delete E.outbox[qid];
-      outboxSave(E.id, E.outbox);
+      sent++;
     } catch (e) {
-      if (e.code === 'EXAM_ENDED') { delete E.outbox[qid]; outboxSave(E.id, E.outbox); examEnded(e.message); break; }
-      break; // koneksi bermasalah — coba lagi pada siklus berikutnya
+      if (e.code === 'EXAM_ENDED') { delete E.outbox[qid]; outboxSave(E.id, E.outbox); examEnded(e.message); flushing = false; return; }
+      // Gagal sementara (jaringan/timeout): berhenti, jadwalkan ulang dengan
+      // exponential backoff — jawaban TETAP di outbox (aman di browser).
+      flushing = false;
+      flushDelay = Math.min(flushDelay * 2, 30000);
+      updateConn(navigator.onLine ? 'sync' : 'off');
+      updatePending();
+      scheduleFlush(flushDelay);
+      return;
     }
   }
   flushing = false;
-  if (!Object.keys(E.outbox).length) updateConn('ok'); else updateConn('sync');
+  outboxSave(E.id, E.outbox);
+  if (!Object.keys(E.outbox).length) {
+    flushDelay = 1000; // sukses — reset backoff
+    updateConn('ok');
+    updatePending();
+  } else if (sent) {
+    scheduleFlush(FLUSH_DEBOUNCE); // masih ada sisa — lanjut cepat
+  }
 }
 
-function refreshGrid() {
+/** Indikator "n belum tersinkron" pada header ujian. */
+function updatePending() {
+  const E = App.exam;
+  if (!E) return;
+  const n = Object.keys(E.outbox).length;
+  const el = $('#ex-conn-txt');
+  if (el && n > 0 && !flushing) el.textContent = `${n} jawaban menunggu kirim ulang`;
+}
+
+// Grid nomor soal dibangun SEKALI lalu diperbarui per-kelas saja (tanpa
+// rebuild 120 tombol setiap klik — tetap responsif di perangkat low-end).
+let gridBtns = {};
+function refreshGrid(currentQid) {
   const grid = $('#ex-grid');
   if (!grid) return;
   const E = App.exam;
-  grid.innerHTML = '';
+  if (!grid._built || grid._built !== E.qs.length) {
+    grid.innerHTML = '';
+    gridBtns = {};
+    for (const q of E.qs) {
+      const b = h('button', {
+        class: 'qbtn',
+        title: `Soal ${q.no}`,
+        onclick: () => gotoQuestion(E.qs.findIndex((x) => x.id === q.id)),
+      }, String(q.no));
+      b.dataset.qid = q.id;
+      gridBtns[q.id] = b;
+      grid.append(b);
+    }
+    grid._built = E.qs.length;
+  }
+  const curNo = E.qs[E.cur]?.no;
   for (const q of E.qs) {
+    const b = gridBtns[q.id];
+    if (!b) continue;
     const st = qState(q);
-    const b = h('button', {
-      class: `qbtn ${st}${q.no === E.qs[E.cur].no ? ' current' : ''}`,
-      title: `Soal ${q.no}${st ? ` (${st})` : ''}`,
-      onclick: () => gotoQuestion(E.qs.findIndex((x) => x.id === q.id)),
-    }, String(q.no));
-    grid.append(b);
+    const cls = `qbtn ${st}${q.no === curNo ? ' current' : ''}`;
+    if (b.className !== cls) b.className = cls;
+    const ttl = `Soal ${q.no}${st ? ` (${st})` : ''}`;
+    if (b.title !== ttl) b.title = ttl;
   }
 }
 
@@ -1051,6 +1132,7 @@ async function examHeartbeat() {
     }
     if (d.deadline_at) E.deadline = new Date(d.deadline_at).getTime();
     if (!Object.keys(E.outbox).length) updateConn('ok');
+    else scheduleFlush(0); // ada yang tertunda — dorong segera
   } catch {
     updateConn(navigator.onLine ? 'sync' : 'off');
   }
@@ -1061,6 +1143,8 @@ function examEnded(msg) {
   if (!E || E.finishing) return;
   E.finishing = true;
   clearIntervals();
+  scheduleFlushCancel();
+  outboxClear(E.id); // jawaban berikutnya ditolak server — outbox tidak relevan
   App.exam = null;
   toast('Ujian diakhiri', msg, 'warn', 6000);
   location.hash = '#/hasil';
@@ -1107,7 +1191,10 @@ async function doFinish(auto) {
     await flushOutbox();
     const d = await api('POST', '/api/participant/exam/finish');
     clearIntervals();
+    scheduleFlushCancel();
+    outboxClear(E.id); // selesai & terkunci — bersihkan penyimpanan sementara browser
     App.exam = null;
+    gridBtns = {};
     toast('Ujian selesai', d.status === 'WAKTU_HABIS' ? 'Waktu habis — jawaban yang terkirim tetap diproses.' : 'Jawaban Anda telah dikunci.', 'ok');
     location.hash = '#/hasil';
   } catch (e) {
@@ -1338,7 +1425,7 @@ async function pagePeserta(root) {
   let formations = [];
   try { formations = (await api('GET', '/api/admin/formations?active=1')).items; } catch { /* kosong */ }
 
-  const searchIn = h('input', { class: 'input search', placeholder: 'Cari nama / NIK / no. registrasi / username…', value: state.search });
+  const searchIn = h('input', { class: 'input search', placeholder: 'Cari nama / NIK / no. registrasi / email / username…', value: state.search });
   const fSel = h('select', { class: 'input' }, h('option', { value: '' }, 'Semua formasi'), formations.map((f) => h('option', { value: f.id }, f.name)));
   const sSel = h('select', { class: 'input' }, h('option', { value: '' }, 'Status akun'), h('option', { value: 'AKTIF' }, 'AKTIF'), h('option', { value: 'NONAKTIF' }, 'NONAKTIF'));
   const eSel = h('select', { class: 'input' },
@@ -1355,7 +1442,8 @@ async function pagePeserta(root) {
       if (!d.items.length) { listWrap.append(emptyState('👥', 'Tidak ada peserta', 'Ubah filter atau tambahkan peserta baru.')); return; }
       listWrap.append(buildTable([
         { label: 'Peserta', cell: (r) => h('div', { style: 'display:flex;gap:10px;align-items:center' },
-          avatarEl(r.photo_data, 'avatar'), h('div', {}, h('div', { class: 'cell-main' }, r.full_name), h('div', { class: 'cell-sub' }, `${r.participant_code} · ${r.username}`))) },
+          h('div', { class: 'avatar', style: 'display:grid;place-items:center;background:#E4EDF7;color:#345D8F;font-weight:700' }, (r.full_name || '?')[0].toUpperCase()),
+          h('div', {}, h('div', { class: 'cell-main' }, r.full_name), h('div', { class: 'cell-sub' }, `${r.participant_code} · ${r.email || r.username}`))) },
         { label: 'NIK', cell: (r) => r.nik },
         { label: 'Formasi', cell: (r) => r.formation_name || '—' },
         { label: 'Akun', cell: (r) => r.is_active ? h('span', { class: 'badge green' }, 'Aktif') : h('span', { class: 'badge gray' }, 'Nonaktif') },
@@ -1418,10 +1506,14 @@ function pesertaForm(id, reload) {
       save.onclick = async () => {
         save.disabled = true;
         const body = collectForm(form);
+        // REVISI EMAIL-LOGIN: password di form edit TIDAK dihapus lagi —
+        // bila diisi, password diganti di Supabase Auth (bug lama: diabaikan
+        // sehingga "password tidak tersimpan"). Kosong = tidak berubah.
+        if (isEdit && !String(body.password || '').trim()) delete body.password;
         try {
-          if (isEdit) { delete body.password; await api('PUT', `/api/admin/participants/${id}`, body); }
+          if (isEdit) await api('PUT', `/api/admin/participants/${id}`, body);
           else await api('POST', '/api/admin/participants', body);
-          toast('Berhasil', isEdit ? 'Data peserta diperbarui.' : 'Peserta baru dibuat.', 'ok');
+          toast('Berhasil', isEdit ? 'Data peserta diperbarui (email/password login tersinkron).' : 'Peserta baru dibuat — akun login email siap.', 'ok');
           m.close(); reload();
         } catch (e) {
           save.disabled = false;
@@ -1458,11 +1550,21 @@ async function fillPesertaForm(form, id) {
     } catch { toast('Foto tidak valid', 'Gunakan berkas gambar JPG/PNG.', 'err'); }
   };
   const birthDate = h('input', { type: 'date', class: 'input', value: cur?.birth_date ? String(cur.birth_date).slice(0, 10) : '' });
+  const emailIn = h('input', { class: 'input', 'data-f': 'email', value: cur?.email ?? cur?.user_email ?? '', autocomplete: 'off', inputmode: 'email', autocapitalize: 'none', spellcheck: false, placeholder: 'email peserta (untuk login)' });
+  const unameIn = h('input', { class: 'input', 'data-f': 'username', value: cur?.username ?? '', autocomplete: 'off', placeholder: 'Otomatis dari email' });
+  const passIn = h('input', { class: 'input', 'data-f': 'password', type: 'text', value: '', autocomplete: 'new-password' });
+  // Username otomatis mengikuti email bila belum diisi manual
+  emailIn.addEventListener('input', () => {
+    if (unameIn.dataset.manual === '1') return;
+    const local = emailIn.value.trim().toLowerCase().split('@')[0] || '';
+    unameIn.value = local.replace(/[^a-z0-9._-]/g, '');
+  });
+  unameIn.addEventListener('input', () => { unameIn.dataset.manual = '1'; });
   form.append(
     fieldEl('Foto Profil (rasio 3:4)', h('div', { style: 'display:flex;gap:12px;align-items:center' }, photoPreview, h('div', {}, photoFile,
       photoValue || cur ? h('button', { class: 'btn btn-ghost btn-sm', style: 'margin-top:8px', onclick: () => { photoValue = null; photoPreview.style.display = 'none'; } }, 'Hapus Foto') : null))),
     fieldEl('Nama Lengkap *', h('input', { class: 'input', 'data-f': 'full_name', value: val('full_name') })),
-    fieldEl('NIK * (16 digit)', h('input', { class: 'input', 'data-f': 'nik', value: val('nik'), maxlength: '16' })),
+    fieldEl('NIK (16 digit — kosongkan untuk otomatis)', h('input', { class: 'input', 'data-f': 'nik', value: val('nik'), maxlength: '16' })),
     fieldEl('Nomor Registrasi *', h('input', { class: 'input', 'data-f': 'participant_code', value: val('participant_code') })),
     fieldEl('Tempat Lahir', h('input', { class: 'input', 'data-f': 'birth_place', value: val('birth_place') })),
     fieldEl('Tanggal Lahir', birthDate),
@@ -1473,9 +1575,10 @@ async function fillPesertaForm(form, id) {
       h('option', { value: '' }, '— Pilih formasi —'), formations.map((f) => h('option', { value: f.id, selected: cur?.formation_id === f.id }, `${f.name} (${f.code})`)))),
     fieldEl('Unit Formasi', h('input', { class: 'input', 'data-f': 'unit_name', value: val('unit_name') })),
     fieldEl('Nomor HP', h('input', { class: 'input', 'data-f': 'phone', value: val('phone') })),
-    fieldEl('Email', h('input', { class: 'input', 'data-f': 'email', value: cur?.email ?? cur?.user_email ?? '' })),
-    fieldEl('Username *', h('input', { class: 'input', 'data-f': 'username', value: cur?.username ?? '', autocomplete: 'off' })),
-    !id ? fieldEl('Password * (min. 8)', h('input', { class: 'input', 'data-f': 'password', type: 'text', value: '' })) : null,
+    fieldEl('Email LOGIN Peserta *', emailIn, 'Email inilah yang dipakai peserta untuk login — tersinkron ke Supabase Auth.'),
+    fieldEl('Username (opsional)', unameIn, 'Hanya pelengkap data; LOGIN memakai EMAIL di atas.'),
+    !id ? fieldEl('Password LOGIN * (min. 6)', passIn, 'Password persis yang disampaikan ke peserta — tidak pernah diubah sistem.')
+        : fieldEl('Ganti Password (opsional)', passIn, 'Kosongkan bila tidak ingin mengganti. Bila diisi: password diganti & sesi lama peserta dicabut.'),
     fieldEl('Status Akun', h('select', { class: 'input', 'data-f': 'status' },
       h('option', { value: 'AKTIF', selected: (cur?.status || 'AKTIF') === 'AKTIF' }, 'AKTIF'),
       h('option', { value: 'NONAKTIF', selected: cur?.status === 'NONAKTIF' }, 'NONAKTIF'))),
@@ -1563,7 +1666,7 @@ function examResetForm(examRow, participantName, reload) {
 }
 
 function resetPwForm(id, name, reload) {
-  const input = h('input', { class: 'input', type: 'text', placeholder: 'Password baru (min. 8 karakter)' });
+  const input = h('input', { class: 'input', type: 'text', placeholder: 'Password baru (min. 6 karakter)' });
   const m = modal({
     title: `Reset Password — ${name}`,
     footer: (foot) => {
@@ -1587,7 +1690,7 @@ async function bulkImportCsv({ m, preview, rows, rpcPath, batchSize = 500, delet
   const txt = h('p', { style: 'color:var(--muted)' }, `Mempersiapkan ${total} baris…`);
   preview.innerHTML = '';
   preview.append(bar, txt);
-  const failed = []; let imported = 0, updated = 0, skipped = 0;
+  const failed = []; let read = 0, imported = 0, updated = 0, skipped = 0;
   try {
     for (let i = 0; i < total; i += batchSize) {
       const chunk = rows.slice(i, i + batchSize);
@@ -1599,23 +1702,24 @@ async function bulkImportCsv({ m, preview, rows, rpcPath, batchSize = 500, delet
       // menghapus peserta yang belum sempat dikirim.
       if (deleteToggle) payload.delete_missing = deleteToggle.checked && (i + batchSize >= total);
       const d = await api('POST', rpcPath, payload);
+      read += d.read ?? chunk.length;
       imported += d.imported || 0;
       updated += d.updated || 0;
       skipped += d.skipped || 0;
       for (const f of d.failed || []) failed.push({ ...f, row: (f.row || 0) + i });
     }
     bar.firstChild.style.width = '100%';
-    txt.textContent = `Selesai: ${imported} ditambah, ${updated} diperbarui, ${skipped} dilewati, ${failed.length} gagal.`;
+    txt.textContent = `Selesai: ${read} baris terbaca · ${imported} akun baru · ${updated} diperbarui · ${skipped} dilewati · ${failed.length} gagal.`;
     if (failed.length) {
       preview.append(h('div', { class: 'error-state', style: 'text-align:left;margin-top:10px' },
         `Ada ${failed.length} baris gagal — periksa daftar berikut (maks. 100 tampil):`),
-        buildTable([{ label: 'Baris', cell: (r) => String(r.row) }, { label: 'Username/Kode', cell: (r) => r.username || r.kode_soal || '—' }, { label: 'Masalah', cell: (r) => r.message }], failed.slice(0, 100)),
+        buildTable([{ label: 'Baris', cell: (r) => String(r.row) }, { label: 'Email/Username/Kode', cell: (r) => r.email || r.username || r.kode_soal || '—' }, { label: 'Masalah', cell: (r) => r.message }], failed.slice(0, 100)),
         h('button', { class: 'btn btn-outline btn-sm', style: 'margin-top:10px', onclick: () => {
-          const header = ['baris', 'username', 'kode_soal', 'masalah'];
-          downloadBlob('laporan-gagal-import.csv', csvBlob([header, ...failed.map((f) => [f.row, f.username || '', f.kode_soal || '', f.message])]));
+          const header = ['baris', 'email', 'username', 'kode_soal', 'masalah'];
+          downloadBlob('laporan-gagal-import.csv', csvBlob([header, ...failed.map((f) => [f.row, f.email || '', f.username || '', f.kode_soal || '', f.message])]));
         } }, '⬇ Unduh Laporan Gagal (CSV)'));
     }
-    toast('Impor selesai', `${imported} ditambah · ${updated} diperbarui · ${failed.length} gagal.`, failed.length ? 'warn' : 'ok');
+    toast('Impor selesai', `${read} terbaca · ${imported} baru · ${updated} diperbarui · ${failed.length} gagal.`, failed.length ? 'warn' : 'ok');
     m.body.querySelector('.x')?.click(); // tutup modal
   } catch (e) {
     txt.textContent = `Impor terhenti: ${e.message}. Baris yang sudah terkirim aman tersimpan; koreksi CSV lalu impor sisanya.`;
@@ -1629,9 +1733,10 @@ function pesertaImport(reload) {
   const preview = h('div');
   const delChk = h('input', { type: 'checkbox', style: 'width:16px;height:16px;accent-color:var(--danger)' });
   const tplRows = [['nama_lengkap', 'nik', 'nomor_registrasi', 'tempat_lahir', 'tanggal_lahir', 'jenis_kelamin', 'profesi', 'formasi', 'unit_formasi', 'nomor_handphone', 'email', 'username', 'password', 'status'],
-  ['Contoh Nama', '1600000000000001', 'REG-101', 'Tenggarong', '1996-05-10', 'L', 'Dokter', 'DOKUM', 'UKM Puskesmas', '081200000001', 'contoh@mail.test', 'peserta101', '', 'AKTIF']];
+  ['Contoh Nama', '1600000000000001', 'REG-101', 'Tenggarong', '1996-05-10', 'L', 'Dokter', 'DOKUM', 'UKM Puskesmas', '081200000001', 'contoh@mail.test', 'peserta101', 'SandiContoh1', 'AKTIF'],
+  ['Contoh Kedua', '', 'REG-102', 'Tenggarong', '1997-01-20', 'P', 'Perawat', 'PERAWAT_PROFESI', 'RSD Taman Harapan', '081200000002', 'dua@mail.test', '', 'SandiDua2026', 'AKTIF']];
   m.body.append(
-    h('p', { style: 'color:var(--muted)' }, 'Gunakan template CSV (pemisah titik-koma). Formasi diisi kode atau nama formasi yang sudah ada. Password boleh kosong — otomatis diisi CBTSIREK2026##. Baris divalidasi SATU PER SATU: baris yang gagal tidak menggugurkan baris lain, dan username yang sudah terdaftar DILEWATI (tanpa akun ganda).'),
+    h('p', { style: 'color:var(--muted)' }, 'Kolom WAJIB: nama_lengkap, email (dipakai LOGIN), password (persis yang disampaikan ke peserta). TIDAK ADA password otomatis — baris tanpa password akan GAGAL dan dilaporkan. Peserta yang sudah ada (dicocokkan lewat email atau username) otomatis DIPERBARUI; password hanya berubah bila diisi di CSV. Baris divalidasi SATU PER SATU: baris gagal tidak menggugurkan baris lain, dan tidak ada akun ganda.'),
     h('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px' },
       h('button', { class: 'btn btn-ghost btn-sm', onclick: () => downloadBlob('template-import-peserta.csv', csvBlob(tplRows)) }, '⬇ Unduh Template'),
     ),
@@ -2726,7 +2831,7 @@ function adminForm(cur, reload) {
   const uname = h('input', { class: 'input', value: cur?.username || '' });
   const fname = h('input', { class: 'input', value: cur?.full_name || '' });
   const email = h('input', { class: 'input', value: cur?.email || '' });
-  const pass = h('input', { class: 'input', type: 'text', placeholder: cur ? 'Biarkan kosong jika tidak diubah' : 'Password (min. 8)' });
+  const pass = h('input', { class: 'input', type: 'text', placeholder: cur ? 'Biarkan kosong jika tidak diubah' : 'Password (min. 6)' });
   const active = h('input', { type: 'checkbox', checked: cur ? cur.is_active : true, style: 'width:18px;height:18px;accent-color:var(--teal-500)' });
   const m = modal({
     title: cur ? 'Edit Superadmin' : 'Tambah Superadmin',
@@ -2761,7 +2866,7 @@ function adminForm(cur, reload) {
   );
 }
 function adminReset(r, reload) {
-  const input = h('input', { class: 'input', type: 'text', placeholder: 'Password baru (min. 8)' });
+  const input = h('input', { class: 'input', type: 'text', placeholder: 'Password baru (min. 6)' });
   const m = modal({
     title: `Reset Password — ${r.username}`,
     footer: (foot) => {
@@ -2781,7 +2886,7 @@ function adminReset(r, reload) {
 // ---------------------------------------------------------------------
 async function pageAudit(root) {
   const state = { page: 1, action: '', search: '' };
-  const actions = ['LOGIN_OK', 'LOGIN_FAIL', 'LOGOUT', 'PARTICIPANT_CREATE', 'PARTICIPANT_UPDATE', 'PARTICIPANT_DELETE', 'PARTICIPANT_IMPORT', 'PARTICIPANT_RESET_PASSWORD', 'QUESTION_CREATE', 'QUESTION_UPDATE', 'QUESTION_DELETE', 'QUESTION_IMPORT', 'PACKAGE_SAVE', 'PACKAGE_LOCK', 'PACKAGE_UNLOCK', 'PACKAGE_GENERATE_FORMATION', 'SCHEDULE_CREATE', 'SCHEDULE_UPDATE', 'SCHEDULE_CANCEL', 'SCHEDULE_STATUS', 'EXAM_START', 'EXAM_RESUME', 'ANSWER_SAVE', 'EXAM_FINISH', 'EXAM_AUTO_FINALIZE', 'SETTINGS_UPDATE', 'EXPORT_PARTICIPANTS', 'EXPORT_RESULTS', 'BACKUP_EXPORT', 'ADMIN_CREATE', 'ADMIN_UPDATE', 'ADMIN_DELETE', 'ADMIN_RESET_PASSWORD'];
+  const actions = ['LOGIN_OK', 'LOGOUT', 'PARTICIPANT_CREATE', 'PARTICIPANT_UPDATE', 'PARTICIPANT_DELETE', 'PARTICIPANT_IMPORT', 'PARTICIPANT_RESET_PASSWORD', 'QUESTION_CREATE', 'QUESTION_UPDATE', 'QUESTION_DELETE', 'QUESTION_IMPORT', 'PACKAGE_SAVE', 'PACKAGE_LOCK', 'PACKAGE_UNLOCK', 'PACKAGE_GENERATE_FORMATION', 'SCHEDULE_CREATE', 'SCHEDULE_UPDATE', 'SCHEDULE_CANCEL', 'SCHEDULE_STATUS', 'EXAM_START', 'EXAM_RESUME', 'EXAM_FINISH', 'EXAM_AUTO_FINALIZE', 'SETTINGS_UPDATE', 'EXPORT_PARTICIPANTS', 'EXPORT_RESULTS', 'BACKUP_EXPORT', 'ADMIN_CREATE', 'ADMIN_UPDATE', 'ADMIN_DELETE', 'ADMIN_RESET_PASSWORD', 'AUTH_EMAIL_MIGRATED'];
   const aSel = h('select', { class: 'input' }, h('option', { value: '' }, 'Semua aktivitas'), actions.map((x) => h('option', { value: x }, x)));
   const searchIn = h('input', { class: 'input search', placeholder: 'Cari username / detail…' });
   const listWrap = h('div');

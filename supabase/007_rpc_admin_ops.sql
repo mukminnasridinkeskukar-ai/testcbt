@@ -678,7 +678,10 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION cbt_admin_monitoring()
-RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+-- PATCH AUDIT: VOLATILE (bukan STABLE) — memanggil cbt_auto_finalize_expired
+-- yang MENULIS. Versi STABLE gagal read-only transaction di PostgREST:
+-- halaman monitoring tidak pernah bisa memfinalisasi ujian kedaluwarsa.
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public AS $$
 DECLARE g users; out jsonb;
 BEGIN
   g := cbt_guard_admin();

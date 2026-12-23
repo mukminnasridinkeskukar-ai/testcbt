@@ -84,6 +84,7 @@ BEGIN
         'cbt_digits', 'cbt_valid_email', 'cbt_get_settings',
         'cbt_setting_bool', 'cbt_setting_num', 'cbt_audit', 'cbt_effective_flags',
         'cbt_auth_email', 'cbt_provision_auth_user', 'cbt_set_auth_password',
+        'cbt_set_auth_email', 'cbt_migrate_legacy_auth_email',
         'cbt_generate_snapshot', 'cbt_exam_payload', 'cbt_finalize_exam',
         'cbt_auto_finalize_expired', 'cbt_snapshot_for_schedule', 'set_updated_at'
       ])

@@ -7,9 +7,14 @@
 
 -- ---------------------------------------------------------------------
 -- GET /api/participant/exam — lanjutkan ujian setelah refresh
+-- PATCH AUDIT: VOLATILE (bukan STABLE) — fungsi ini MEMANGGIL
+-- cbt_finalize_exam/cbt_auto_finalize_expired yang MENULIS. Fungsi
+-- STABLE dijalankan PostgREST dalam transaksi read-only sehingga versi
+-- STABLE gagal "cannot execute INSERT in a read-only transaction"
+-- di produksi tepat saat waktu habis — finalisasi lazy tidak jalan.
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION cbt_exam_get() RETURNS jsonb
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public AS $$
 DECLARE u users; p participants%ROWTYPE; pe participant_exams%ROWTYPE; fin participant_exams%ROWTYPE;
         s jsonb; sched exam_schedules%ROWTYPE;
 BEGIN
@@ -101,9 +106,12 @@ BEGIN
   SELECT count(*) FILTER (WHERE selected_label IS NOT NULL) INTO answered
     FROM participant_answers WHERE participant_exam_id = pe.id;
 
-  PERFORM cbt_audit('ANSWER_SAVE', 'participant_exam_question', p_question,
-    jsonb_build_object('has_answer', v_label IS NOT NULL, 'marked', COALESCE(p_marked,false), 'confirmed', COALESCE(p_confirmed,false)),
-    p_ip, p_ua, u.id, pe.participant_id);
+  -- PATCH PERFORMA (audit total): audit log per-autosave DIHAPUS.
+  -- 500 peserta × 120 jawaban = 60.000 tulis ganda pada audit_logs dalam
+  -- satu sesi ujian — beban tulis terbesar saat serentak dan menggelembung
+  -- tabel audit. Status jawaban cukup tercatat pada participant_answers
+  -- (selected_label, answered_at, updated_at) + EXAM_START/EXAM_FINISH
+  -- tetap teraudit. Tidak ada kehilangan informasi integritas.
 
   RETURN jsonb_build_object('ok', true, 'data', jsonb_build_object(
     'server_time', to_char(now() AT TIME ZONE 'utc','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),

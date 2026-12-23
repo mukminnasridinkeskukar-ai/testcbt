@@ -12,7 +12,7 @@ Arsitektur: **GitHub (repository) + GitHub Pages (hosting frontend statis) + Sup
 | Hosting frontend | **GitHub Pages** (statis) | HTML + CSS + JS — tanpa kode server |
 | Transport | `assets/js/cbt-api.js` | Menerjemahkan pemanggilan UI → RPC Supabase (pengganti adaptor Vercel lama) |
 | Backend | **Supabase PostgreSQL** | Seluruh logika: fungsi `cbt_*` (SECURITY DEFINER) + **RLS** |
-| Autentikasi | **Supabase Auth** (GoTrue) | Login username/password; password bcrypt milik GoTrue; sesi dikelola `supabase-js` (token disimpan oleh SDK di localStorage — mekanisme standar Supabase Auth agar sesi bertahan saat refresh; **tidak ada data aplikasi** di browser) |
+| Autentikasi | **Supabase Auth** (GoTrue) | Login **EMAIL** (peserta) / username (panitia); password bcrypt milik GoTrue — persis isian Superadmin; sesi dikelola `supabase-js` (token disimpan oleh SDK di localStorage — mekanisme standar Supabase Auth agar sesi bertahan saat refresh; **tidak ada data aplikasi** di browser) |
 | Penjadwal | **Supabase pg_cron** (di dalam database) | Finalisasi ujian kedaluwarsa tiap 1 menit — tanpa cron eksternal |
 
 ## Struktur
@@ -26,19 +26,22 @@ Arsitektur: **GitHub (repository) + GitHub Pages (hosting frontend statis) + Sup
 │   ├── images/             # Logo & favicon
 │   └── js/
 │       ├── config.js       # KONFIGURASI SATU-SATUNYA: Supabase URL + Anon Key
-│       ├── vendor/supabase.umd.js  # supabase-js v2 (vendored — tanpa ketergantungan CDN)
+│       ├── vendor/supabase.umd.js  # supabase-js v2 (vendored — tanpa CDN)
+│       ├── vendor/chart.umd.min.js # Chart.js (vendored — tanpa CDN)
 │       ├── cbt-api.js      # Transport: endpoint UI → RPC Supabase + sesi GoTrue
 │       └── app.js          # UI aplikasi (login, dashboard peserta, ruang ujian, panel superadmin)
 ├── supabase/
 │   ├── 001_schema.sql      # Skema tabel (idempoten)
 │   ├── 002_rls.sql         # RLS + GRANT/REVOKE + penguncian EXECUTE fungsi
-│   ├── 003_rpc_core.sql    # Helper + sesi + mesin ujian (mulai/finalisasi otomatis)
+│   ├── 003_rpc_core.sql    # Helper + sesi + mesin ujian (provisi akun EMAIL)
 │   ├── 004_rpc_peserta.sql # Autosave/heartbeat/finish/hasil (lazy-finalisasi)
-│   ├── 005_rpc_admin_people.sql  # Peserta + impor CSV + formasi
+│   ├── 005_rpc_admin_people.sql  # Peserta (email+password login) + impor CSV MERGE + formasi
 │   ├── 006_rpc_admin_bank.sql    # Akun admin + bank soal + impor/export
 │   ├── 007_rpc_admin_ops.sql     # Paket, jadwal, hasil, dashboard, reset ujian + pemantauan cron
 │   ├── 008_cron.sql        # pg_cron: finalisasi otomatis tiap 1 menit + kebersihan riwayat
+│   ├── 009_exec_lock.sql   # Kunci EXECUTE fungsi internal
 │   ├── 010_seed_superadmin.sql   # Akun superadmin awal (GANTI password!)
+│   ├── 011_email_login_migration.sql # MIGRASI EMAIL-LOGIN + index (aman, tanpa hapus data)
 │   ├── 020_seed_soal.sql   # Bank soal resmi 1.820 soal (20 umum + 100 × 18 formasi)
 │   └── test/               # Pengujian end-to-end PostgreSQL lokal (PGlite)
 └── tools/                  # Template CSV impor peserta & soal
@@ -49,8 +52,9 @@ Arsitektur: **GitHub (repository) + GitHub Pages (hosting frontend statis) + Sup
 ### 1. Supabase — siapkan database
 
 1. Buka proyek Supabase Anda (yang sudah ada) → **SQL Editor**.
-2. Jalankan berurutan: `001` → `002` → `003` → `004` → `005` → `006` → `007` → `008` → `009` → `010` → `020`. Semua berkas idempoten (aman dijalankan ulang; data yang sudah ada tidak diubah). Berkas `009_exec_lock.sql` mengunci EXECUTE fungsi database — wajib dijalankan setelah 003–007.
-3. Catat dua nilai dari **Settings → API**:
+2. Jalankan berurutan: `001` → `002` → `003` → `004` → `005` → `006` → `007` → `008` → `009` → `010` → `011` → `020`. Semua berkas idempoten (aman dijalankan ulang; data yang sudah ada tidak diubah). Berkas `009_exec_lock.sql` mengunci EXECUTE fungsi database; `011_email_login_migration.sql` memasang index email + memindahkan email login peserta lama ke email nyata (laporan tampil di output).
+3. **WAJIB untuk ratusan peserta login serentak:** Dashboard → **Authentication → Rate Limits** → naikkan batas endpoint *Token (password grant)* mis. menjadi `1000` per menit (default 30/menit per IP akan menolak login serentak dari satu jaringan ujian dengan HTTP 429).
+4. Catat dua nilai dari **Settings → API**:
    - **Project URL** — mis. `https://abcdxyz.supabase.co`
    - **anon public key** — kunci publik (Bukan service_role!)
 
@@ -79,7 +83,8 @@ window.CBT_CONFIG = {
 
 1. Buka aplikasi → halaman login tampil tanpa pesan diagnostik berarti koneksi Supabase sehat (diagnostik otomatis tampil di kartu login bila konfigurasi/database bermasalah).
 2. Login `superadmin` (password awal di `010_seed_superadmin.sql` — segera ganti dari menu **Akun Superadmin**).
-3. Verifikasi cron: menu **Monitoring CBT** → panel *Cron Finalisasi Otomatis* menampilkan job AKTIF + tombol jalankan manual.
+3. Buat/impor peserta dengan **email + password** → peserta login memakai email tsb, password persis isian Superadmin.
+4. Verifikasi cron: menu **Monitoring CBT** → panel *Cron Finalisasi Otomatis* menampilkan job AKTIF + tombol jalankan manual.
 
 ## Keamanan inti
 
@@ -105,5 +110,5 @@ cd supabase/test && node verify-exec-lock.mjs
 
 - 120 soal per peserta: **20 soal umum + 100 soal khusus formasi**.
 - Nilai = `(benar_umum×wU + benar_khusus×wK) / (20×wU + 100×wK) × 100`.
-- Timer server; jawaban tersimpan otomatis per pilihan; koneksi putus → sinkron ulang otomatis.
+- Timer server; jawaban tersimpan otomatis per pilihan (debounce 300 ms + retry backoff + outbox sessionStorage saat koneksi putus); koneksi kembali → sinkron ulang otomatis.
 - Zona tampilan WITA (Asia/Makassar); database tersimpan UTC.

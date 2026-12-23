@@ -71,7 +71,9 @@
     return configProblem() === null;
   }
 
-  /** Identitas login: username/HP/email → email GoTrue (aturan adaptor lama). */
+  // Identitas login: EMAIL (peserta) / username (panitia) → email GoTrue.
+  // REVISI EMAIL-LOGIN: peserta login dengan email nyata isi Superadmin;
+  // input tanpa '@' dipetakan ke domain sintetis (akun panitia & legacy).
   function authEmail(u) {
     const s = String(u || '').trim().toLowerCase();
     return s.includes('@') ? s : `${s}@${AUTH_DOMAIN}`;
@@ -246,8 +248,15 @@
     const email = authEmail(username);
     const { data, error } = await c.auth.signInWithPassword({ email, password: String(password || '') });
     if (error || !data || !data.session) {
+      // Batas laju Supabase Auth (mis. ratusan peserta login serentak dari
+      // satu jaringan) → 429: pesan jelas + MUNGKIN dicoba lagi, bukan
+      // "password salah" yang menyesatkan.
+      if (error && error.status === 429) {
+        throw new ApiError(429, 'RATE_LIMIT',
+          'Terlalu banyak percobaan login dalam waktu singkat. Tunggu ±30 detik lalu coba lagi. (Jika terjadi saat serentak, panitia harus menaikkan Rate Limit Auth di Dashboard Supabase.)');
+      }
       // Pesan seragam — mencegah pengintaian keberadaan akun (user enumeration)
-      throw new ApiError(401, 'LOGIN_FAIL', 'Username atau password salah.');
+      throw new ApiError(401, 'LOGIN_FAIL', 'Email atau password salah.');
     }
     const { data: me } = await c.rpc('cbt_me');
     const meR = me;

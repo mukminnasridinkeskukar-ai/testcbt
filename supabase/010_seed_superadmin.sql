@@ -7,7 +7,9 @@
 -- PENTING:
 --   * GANTI password awal di baris bertanda GANTI sebelum menjalankan,
 --     ATAU login lalu ganti password dari menu Akun Superadmin.
---   * Peserta memakai password awal: CBTSIREK2026## (diatur saat impor).
+--   * REVISI EMAIL-LOGIN: password peserta TIDAK ADA yang otomatis —
+--     setiap password peserta ditetapkan sendiri oleh Superadmin saat
+--     membuat/impor akun (persis isian, tanpa perubahan).
 -- =====================================================================
 
 -- Akun superadmin pertama

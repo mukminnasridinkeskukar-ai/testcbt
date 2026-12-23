@@ -6,13 +6,19 @@
   <title>Halaman tidak ditemukan — TEST-CBT SIREK</title>
   <script>
     // GitHub Pages: jalur tanpa hash dialihkan ke aplikasi (routing hash-based).
-    // PATCH AUDIT: redirect sebelumnya memakai pathname-relatif (…/index.html
-    // di folder path yang salah) sehingga path bersarang bisa berputar
-    // 404 → redirect → 404. Repository ini adalah user site (<user>.github.io)
-    // dengan custom domain — base SELALU root, jadi arahkan ke origin root.
+    // PATCH AUDIT: redirect sebelumnya memakai origin-root tetap — salah bila
+    // repository di-serve sebagai PROJECT SITE (<user>.github.io/<repo>/)
+    // tanpa custom domain. Hitung base dari pathname saat ini sehingga
+    // benar untuk USER SITE (root) maupun PROJECT SITE (sub-path), lalu
+    // lempar rute lama ke hash agar SPA mengambil alih tanpa loop 404.
     (function () {
-      var target = location.origin + '/index.html' + (location.hash || '');
-      location.replace(target);
+      var path = location.pathname.replace(/\/+$/, '');
+      var m = path.match(/^(.*)\/(?:index\.html|404\.html)?$/);
+      var base = (m && m[1]) || '';
+      var old = path.slice(base.length).replace(/^\/+/, '');
+      var hash = location.hash || (old && !old.match(/^(index\.html|404\.html)?$/)
+        ? '#/' : (location.hash || '#/'));
+      location.replace(base + '/index.html' + hash);
     })();
   </script>
 </head>

@@ -127,7 +127,9 @@ BEGIN
     'user', jsonb_build_object(
       'id', u.id, 'username', u.username, 'role', u.role,
       'full_name', u.full_name, 'fullName', u.full_name,
-      'email', u.email, 'is_active', u.is_active),
+      'email', u.email, 'is_active', u.is_active,
+      -- email login aktual di GoTrue (identitas Supabase Auth)
+      'login_email', (SELECT email FROM auth.users WHERE id = u.id)),
     'participant', CASE WHEN p.id IS NULL THEN NULL ELSE jsonb_build_object(
       'id', p.id, 'participant_code', p.participant_code, 'full_name', p.full_name) END,
     'server_time', to_char(now() AT TIME ZONE 'utc','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')));
@@ -153,9 +155,11 @@ END $$;
 -- ---------------------------------------------------------------------
 -- PROVISIONING AKUN SUPABASE AUTH (dipanggil fungsi admin)
 -- ---------------------------------------------------------------------
--- Email sintetis deterministik dari username (aturan yang SAMA dipakai
--- adaptor login): bila username mengandung '@' dipakai apa adanya,
--- selain itu <username>@cbt-sirek.kukar.id
+-- Pemetaan username → email sintetis deterministik (aturan yang SAMA
+-- dipakai adaptor login): bila identifier mengandung '@' dipakai apa
+-- adanya, selain itu <username>@cbt-sirek.kukar.id. Dipakai hanya untuk
+-- akun TANPA email (superadmin/panitia & peserta legacy sebelum
+-- migrasi email) — peserta baru SELALU memakai email nyata.
 CREATE OR REPLACE FUNCTION cbt_auth_email(p_username text) RETURNS text
 LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE WHEN position('@' in lower(btrim(p_username))) > 0
@@ -163,14 +167,28 @@ LANGUAGE sql IMMUTABLE AS $$
               ELSE lower(btrim(p_username)) || '@cbt-sirek.kukar.id' END
 $$;
 
--- Buat pengguna di auth.users + auth.identities; kembalikan id-nya.
+-- REVISI EMAIL-LOGIN (audit total 2026): email login peserta kini adalah
+-- EMAIL NYATA isi Superadmin (kolom p_email). Pemetaan username → email
+-- sintetis (cbt_auth_email) hanya dipakai BILA p_email kosong — untuk
+-- akun superadmin/panitia dan peserta legacy sebelum migrasi email.
+-- Tanda tangan mundur-kompatibel: parameter lama (username, password,
+-- role, full_name) tidak berubah posisi; email ditambah di urutan ke-5.
+-- Password diproses bcrypt (crypt + gen_salt('bf')) — IDENTIK dengan
+-- mekanisme GoTrue Supabase — TIDAK PERNAH disimpan sebagai teks biasa.
 CREATE OR REPLACE FUNCTION cbt_provision_auth_user(
-  p_username text, p_password text, p_role text, p_full_name text DEFAULT NULL)
+  p_username text, p_password text, p_role text, p_full_name text DEFAULT NULL, p_email text DEFAULT NULL)
 RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, auth, extensions AS $$
 DECLARE
-  v_email text := cbt_auth_email(p_username);
+  v_email text;
   v_id    uuid;
 BEGIN
+  IF COALESCE(p_password,'') = '' THEN
+    RAISE EXCEPTION 'password wajib diisi (tidak boleh kosong/otomatis)';
+  END IF;
+  -- Email login: EMAIL NYATA bila diberikan; sintetis hanya sebagai fallback.
+  v_email := lower(btrim(COALESCE(p_email,'')));
+  IF v_email = '' THEN v_email := cbt_auth_email(p_username); END IF;
+
   SELECT id INTO v_id FROM auth.users WHERE lower(email) = v_email LIMIT 1;
   IF v_id IS NULL THEN
     INSERT INTO auth.users (instance_id, id, aud, role, email,
@@ -200,7 +218,8 @@ BEGIN
               jsonb_build_object('sub', v_id::text, 'email', v_email), now(), now(), now());
     END IF;
   ELSE
-    -- pengguna auth sudah ada (mis. impor ulang): pastikan password & metadata sinkron
+    -- Pengguna auth sudah ada (mis. impor ulang): pastikan password &
+    -- metadata sinkron dengan isian Superadmin — persis, tanpa perubahan.
     UPDATE auth.users SET encrypted_password = crypt(p_password, gen_salt('bf', 10)),
                           email_confirmed_at = COALESCE(email_confirmed_at, now()),
                           raw_user_meta_data = jsonb_build_object('username', p_username, 'role', p_role, 'full_name', p_full_name),
@@ -208,6 +227,24 @@ BEGIN
     WHERE id = v_id;
   END IF;
   RETURN v_id;
+END $$;
+
+-- Perbarui email login di auth.users + auth.identities (GoTrue membaca
+-- email dari kedua tempat). Dipakai saat Superadmin mengubah email/username.
+CREATE OR REPLACE FUNCTION cbt_set_auth_email(p_auth_id uuid, p_email text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, auth AS $$
+DECLARE v_email text := lower(btrim(COALESCE(p_email,'')));
+BEGIN
+  IF v_email = '' OR v_email NOT LIKE '%@%.%' OR position(' ' in v_email) > 0 THEN
+    RAISE EXCEPTION 'email login tidak valid: "%"', v_email;
+  END IF;
+  UPDATE auth.users SET email = v_email,
+                        email_confirmed_at = COALESCE(email_confirmed_at, now()),
+                        updated_at = now()
+  WHERE id = p_auth_id;
+  UPDATE auth.identities SET identity_data = jsonb_set(identity_data, '{email}', to_jsonb(v_email), true),
+                             updated_at = now()
+  WHERE user_id = p_auth_id AND provider = 'email';
 END $$;
 
 -- Ganti password pengguna + cabut semua refresh token (sesi lama mati)
