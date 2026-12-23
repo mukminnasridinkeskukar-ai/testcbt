@@ -219,12 +219,77 @@ menghapus ketergantungan Vercel (melanggar batasan arsitektur bila dibiarkan).
 
 ---
 
+## 12. Perbaikan pasca-deploy — SQL 010 gagal ERROR 42725 (23 Des 2026)
+
+**Gejala di lapangan**: saat menjalankan `010_seed_superadmin.sql` di Supabase SQL
+Editor produksi muncul:
+
+```
+ERROR:  42725: function cbt_provision_auth_user(unknown, unknown, unknown, unknown) is not unique
+LINE 16: SELECT cbt_provision_auth_user('superadmin', 'CBTSIREK2026##', 'SUPERADMIN', 'Superadmin Utama');
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+```
+
+**Akar masalah — overload legacy 4 argumen tertinggal di database produksi.**
+SQL pra-audit mendefinisikan `cbt_provision_auth_user(p_username text, p_password
+text, p_role text, p_full_name text DEFAULT NULL)` — 4 argumen. Revisi audit
+menambah parameter ke-5 `p_email text DEFAULT NULL` (untuk email login nyata
+peserta). `CREATE OR REPLACE FUNCTION` dengan jumlah argumen **berbeda** tidak
+menggantikan fungsi lama — ia MENAMBAH overload baru, sehingga database produksi
+kini memuat dua signature sekaligus:
+
+1. `cbt_provision_auth_user(text, text, text, text)` — legacy
+2. `cbt_provision_auth_user(text, text, text, text, text)` — kanonik (2 DEFAULT)
+
+Panggilan dengan 4 literal string valid untuk KEDUA kandidat (DEFAULT membuat
+signature 5-argumen menerima 4 argumen) dan PostgreSQL tidak punya aturan
+memilih → ERROR 42725. Diff seluruh signature lama vs revisi membuktikan ini
+satu-satunya fungsi dengan perubahan arity; tidak ada fungsi lain yang rentan.
+
+**Perbaikan yang diterapkan pada paket ini (dua lapis):**
+
+1. `supabase/003_rpc_core.sql` — blok `DO $drop_legacy_overload$` idempoten
+   tepat setelah definisi kanonik: menghapus SETIAP overload
+   `cbt_provision_auth_user` yang argumennya bukan persis
+   `(text,text,text,text,text)`, menyisakan signature kanonik. Menjalankan ulang
+   003 yang sudah dipatch = pembersihan otomatis.
+2. `supabase/010_seed_superadmin.sql` — panggilan kini 5 argumen EKSPLISIT dengan
+   cast `::text` (`..., NULL::text`), sehingga selalu menunjuk signature kanonik
+   secara unik bahkan bila overload legacy belum dihapus.
+
+**Verifikasi (database PostgreSQL nyata, PGlite — 13/13 asersi lulus; suite
+regresi penuh 114/114 tetap lulus)**:
+
+| Skenario | Hasil |
+|---|---|
+| DB dengan 2 overload (kanonik + legacy) + panggilan 4-argumen literal | **Reproduksi ERROR 42725** — persis seperti laporan pengguna |
+| Panggilan 5-argumen eksplisit + cast ::text (patch 010) | Berhasil unik; akun superadmin dibuat di `auth.users` (`superadmin@cbt-sirek.kukar.id`, role SUPERADMIN) |
+| Blok pembersih dari 003 | Tersisa tepat 1 signature kanonik |
+| Panggilan 4-argumen literal setelah pembersihan | Berhasil (resolusi via DEFAULT) |
+| Isi lengkap 010 + jalankan ulang (idempotensi) | Tetap 1 superadmin aktif, tidak duplikat, tidak error |
+| Regresi: `cbt_admin_participant_save` (pemanggil 5-argumen) | Berfungsi — akun auth email nyata terbentuk |
+| Regresi: `cbt_me` superadmin & peserta uji | `ok:true`, role benar |
+| Suite SQL penuh (114 asersi) | **114/114 LOLOS** |
+
+**Tindakan untuk produksi** (pilih salah satu, keduanya aman dijalankan ulang):
+- **Cara A (paling sederhana)**: jalankan ulang `003_rpc_core.sql` yang sudah
+  dipatch → blok pembersih menghapus overload legacy secara otomatis; lalu
+  jalankan `010_seed_superadmin.sql`.
+- **Cara B (tanpa memuat ulang file)**: di SQL Editor jalankan
+  `DROP FUNCTION IF EXISTS cbt_provision_auth_user(text, text, text, text);`
+  lalu jalankan `010_seed_superadmin.sql`.
+
+---
+
 ### Lampiran: cara mengulang pengujian otomatis
 
 ```bash
-# 1) Suite SQL (88 asersi) — tanpa kredensial apa pun:
+# 1) Suite SQL (114 asersi) — tanpa kredensial apa pun:
 cd supabase/test && npm i @electric-sql/pglite && node run-tests.mjs
 
 # 2) Verifikasi kunci EXECUTE per peran (dari root repo):
 cd supabase/test && npm i @electric-sql/pglite && node verify-exec-lock.mjs
+
+# 3) Verifikasi perbaikan ERROR 42725 (reproduksi + patch):
+cd supabase/test && npm i @electric-sql/pglite && node verify-42725-fix.mjs
 ```

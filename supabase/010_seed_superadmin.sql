@@ -13,7 +13,12 @@
 -- =====================================================================
 
 -- Akun superadmin pertama
-SELECT cbt_provision_auth_user('superadmin', 'CBTSIREK2026##', 'SUPERADMIN', 'Superadmin Utama');
+-- [PATCH 42725]: panggil dengan 5 argumen EKSPLISIT + cast ::text.
+-- Bila database masih memuat overload legacy 4-argumen dari SQL lama,
+-- panggilan 4 argumen menjadi ambigu (ERROR 42725 "is not unique");
+-- panggilan 5 argumen selalu menunjuk signature kanonik secara unik.
+SELECT cbt_provision_auth_user('superadmin'::text, 'CBTSIREK2026##'::text,
+                               'SUPERADMIN'::text, 'Superadmin Utama'::text, NULL::text);
 
 INSERT INTO users (id, username, role, full_name, email, is_active)
 SELECT id, 'superadmin', 'SUPERADMIN', 'Superadmin Utama', NULL, true

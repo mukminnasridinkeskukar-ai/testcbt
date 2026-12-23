@@ -229,6 +229,34 @@ BEGIN
   RETURN v_id;
 END $$;
 
+-- [PATCH 42725 — ditemukan saat deployment produksi 23 Des 2026]
+-- Database lama (pra-audit) menyimpan signature LEGACY 4 argumen
+-- cbt_provision_auth_user(text,text,text,text). CREATE OR REPLACE dengan
+-- jumlah argumen BERBEDA tidak menggantinya — ia MENAMBAH overload baru,
+-- sehingga dua overload hidup berdampingan dan setiap panggilan 4 argumen
+-- ambigu: ERROR 42725 "function cbt_provision_auth_user(...) is not
+-- unique" (menjadikan 010_seed_superadmin.sql gagal). Blok idempoten ini
+-- menyisakan HANYA signature kanonik (text,text,text,text,text).
+DO $drop_legacy_overload$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT p.oid::regprocedure AS sig
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = 'cbt_provision_auth_user'
+      AND COALESCE(
+            (SELECT array_agg(x::regtype::text ORDER BY ord)
+             FROM unnest(p.proargtypes) WITH ORDINALITY AS t(x, ord)),
+            ARRAY[]::text[])
+          <> ARRAY['text','text','text','text','text']::text[]
+  LOOP
+    EXECUTE 'DROP FUNCTION ' || r.sig::text;
+    RAISE NOTICE 'cbt_provision_auth_user: overload legacy dihapus (%)', r.sig::text;
+  END LOOP;
+END $drop_legacy_overload$;
+
 -- Perbarui email login di auth.users + auth.identities (GoTrue membaca
 -- email dari kedua tempat). Dipakai saat Superadmin mengubah email/username.
 CREATE OR REPLACE FUNCTION cbt_set_auth_email(p_auth_id uuid, p_email text)
